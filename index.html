@@ -211,7 +211,7 @@ function setS(patch){ Object.assign(STATE,patch); }
 try{ const pref=localStorage.getItem('cc_rail_collapsed'); STATE.railCollapsed = pref==='1' || (pref===null && window.matchMedia('(max-width:820px)').matches); }catch(_){ STATE.railCollapsed=false; }
 
 /* ---- LIVE DATA ------------------------------------------------------------ */
-const DATA={ footEdits:{},footingPours:{},cupPours:{},poursUser:{},etZones:{},pins:{},grid:null,
+const DATA={ footEdits:{},footingPours:{},footStatus:{},cupPours:{},poursUser:{},etZones:{},pins:{},grid:null,
   rfi:{},markups:{},inspections:{},calib:{dx:0,dy:0,sx:1,sy:1},mapGrid:null,feed:{},
   tools:{},att:{foremen:{},members:{},areas:{},dates:[],date:'',records:{},loaded:false}, users:{}, schedule:null,
   superSched:{projects:{},meta:{},companies:{},holidays:{}} };
@@ -250,6 +250,7 @@ let _legacy=false, _cc=false;
 function startLegacySync(){ if(_legacy)return; _legacy=true;
   rootListen('cup-foundation/footingEdits',v=>{ DATA.footEdits=v||{}; if(M.base) buildFootings(); });
   rootListen('cup-foundation/footingPours',v=>{ DATA.footingPours=v||{}; if(onMap()){renderDock();repaint();} softUpdate(); });
+  rootListen('footings',v=>{ DATA.footStatus=v||{}; if(onMap())repaint(); softUpdate(); });   // per-footing DONE status (shared with CUP dashboard, keyed 'fnd'+no)
   rootListen('cup-foundation/pours',v=>{ DATA.cupPours=v||{}; refreshPours(); });
   rootListen('pours-user',v=>{ DATA.poursUser=v||{}; refreshPours(); cupReact(); });
   rootListen('pour-overrides',v=>{ DATA.pourOverrides=v||{}; cupReact(); });
@@ -502,7 +503,7 @@ function closeModal(){ document.getElementById('modal').classList.remove('open')
 document.getElementById('modal').addEventListener('click',e=>{ if(e.target.id==='modal')closeModal(); });
 window.closeModal=closeModal;
 const fmtDate=d=>{ if(!d)return''; const x=new Date(/^\d{4}-\d{2}-\d{2}$/.test(d)?d+'T00:00:00':d); return isNaN(x)?String(d):x.toLocaleDateString(undefined,{month:'short',day:'numeric'}); };
-const POURCOL={PENDING:'#3B82F6',ORDERED:'#F59E0B',COMPLETE:'#22C55E'};
+const POURCOL={PENDING:'#38bdf8',ORDERED:'#fbbf24',COMPLETE:'#34d399'};   // aligned to CUP FND_STAT (scheduled/in-progress/complete)
 const POURLBL={PENDING:'SCHEDULED',ORDERED:'IN PROGRESS',COMPLETE:'COMPLETE'};
 async function ensureXLSX(){ if(window.XLSX)return; await new Promise((res,rej)=>{const s=document.createElement('script');s.src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js";s.onload=res;s.onerror=rej;document.head.appendChild(s);}); }
 async function ensurePdfjs(){ if(window.pdfjsLib)return; await new Promise((res,rej)=>{const s=document.createElement('script');s.src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js";s.onload=()=>{pdfjsLib.GlobalWorkerOptions.workerSrc="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";res();};s.onerror=rej;document.head.appendChild(s);}); }
@@ -551,7 +552,7 @@ function dashCharts(){
   const seq={}; pours.forEach(p=>{const k=(p.sequence!=null&&p.sequence!=='')?('Seq '+p.sequence):'Unassigned';(seq[k]=seq[k]||{tot:0,done:0});seq[k].tot++;if(p.status==='COMPLETE')seq[k].done++;});
   const seqRows=Object.keys(seq).sort().map((k,i)=>({label:k,v:seq[k].done,max:seq[k].tot||1,c:SEQPAL[i%SEQPAL.length],sub:`${seq[k].done}/${seq[k].tot} pours`}));
   const famName=t=>{t=String(t).toUpperCase();if(t.indexOf('MPC')===0)return'Micro-pile caps';if(t.indexOf('PC')===0)return'Pile caps';if(t.indexOf('GB')===0)return'Grade beams';if(t.indexOf('WF')===0)return'Wall footings';if(t[0]==='F')return'Footings';return'Other';};
-  const famC={'Micro-pile caps':'#F59E0B','Pile caps':'#8B5CF6','Footings':'#22C55E','Grade beams':'#566072','Wall footings':'#06B6D4','Other':'#64748B'};
+  const famC={'Micro-pile caps':'#fbbf24','Pile caps':'#a78bfa','Footings':'#ec4899','Grade beams':'#5b6b86','Wall footings':'#06B6D4','Other':'#64748B'};   // match footing-map TYPECOL (CUP-aligned)
   const fam={}; foots.forEach(f=>{const k=famName(f.type);fam[k]=(fam[k]||0)+1;});
   const famRows=Object.keys(fam).sort((a,b)=>fam[b]-fam[a]).map(k=>({label:k,v:fam[k],max:foots.length||1,c:famC[k]||'#64748B',sub:String(fam[k])}));
   const rsl={}; [...RFI_DRIVE,...Object.values(DATA.rfi)].forEach(r=>{const st=r.status||'—';rsl[st]=(rsl[st]||0)+1;});
@@ -680,7 +681,7 @@ function embWorld(px,py){ const e=M.emb; if(!e) return {x:px*(M.planW||1),y:py*(
   const u=0.5+(px-0.5)*M.calib.sx+M.calib.dx, v=0.5+(py-0.5)*M.calib.sy+M.calib.dy;
   const fx=(u-e.nx0)/(e.nx1-e.nx0), fy=(v-e.ny0)/(e.ny1-e.ny0);
   return { x:e.wx0+fx*(e.wx1-e.wx0), y:e.wy0+fy*(e.wy1-e.wy0) }; }
-const TYPECOL=t=>{t=String(t).toUpperCase();if(t.indexOf('MPC')===0)return'#F59E0B';if(t.indexOf('PC')===0)return'#8B5CF6';if(t[0]==='F')return'#22C55E';if(t.indexOf('GB')===0)return'#566072';return'#566072';};
+const TYPECOL=t=>{t=String(t).toUpperCase();if(t.indexOf('MPC')===0)return'#fbbf24';if(t.indexOf('PC')===0)return'#a78bfa';if(t[0]==='F')return'#ec4899';if(t.indexOf('GB')===0)return'#5b6b86';return'#5b6b86';};   // aligned to CUP: F(spread)=magenta-pink, PC=violet, MPC=amber, GB=slate
 /* RFI "applies to" footing scope — families + individual type codes (or all). Mirrors TYPECOL's prefix logic. */
 const FOOT_FAMILIES=[['MPC','Micro-pile caps'],['PC','Pile caps'],['F','Footings'],['GB','Grade beams'],['WF','Wall footings']];
 function familyOf(t){ t=String(t||'').toUpperCase(); if(t.indexOf('MPC')===0)return'MPC'; if(t.indexOf('PC')===0)return'PC'; if(t.indexOf('GB')===0)return'GB'; if(t.indexOf('WF')===0)return'WF'; if(t[0]==='F')return'F'; return'F'; }
@@ -705,7 +706,7 @@ function rfiWorldPoly(r){
 // RFI edits require unlocked editing — if locked, pop the PIN pad AND remember the action so it resumes after unlock.
 let _afterUnlock=null;
 function requireRfiEdit(retry){ if(can('rfiEdit'))return true; if(EDIT_LOCKED){ _afterUnlock=(typeof retry==='function')?retry:null; toast('Unlock editing first — then it’ll continue','info'); openUnlockModal(); } else toast('Your role can’t edit RFIs','warn'); return false; }
-const SEQPAL=['#22C55E','#06B6D4','#A855F7','#8B5CF6','#EC4899','#3B82F6','#14B8A6','#F59E0B','#EAB308','#0EA5E9'];
+const SEQPAL=['#38bdf8','#22d3ee','#a78bfa','#fbbf24','#f97316','#2dd4bf','#0ea5e9','#eab308','#a855f7','#ef4444'];   // aligned to CUP sequence hues; no green (green now = complete)
 const PIN_COL={installed:'#22C55E',todo:'#EF4444',next:'#F59E0B'};
 const INSP_COL={'':'#6b7691',READY:'#F59E0B',PASS:'#22C55E',FAIL:'#EF4444'};
 const INSP_STAGES=['','READY','PASS','FAIL'], INSP_LABEL={'':'Not started',READY:'Ready for inspection',PASS:'Passed',FAIL:'Failed'};
@@ -765,10 +766,10 @@ function openEmbedFromFooting(id){ const e=DATA.pins[id]; if(e)openDetail({kind:
 window.openEmbedFromFooting=openEmbedFromFooting;
 async function syncMap(){ const ic=document.getElementById('syncMapIcon'); if(ic)ic.style.animation='spin .8s linear infinite';
   try{
-    const [fe,fp,cp,ez,pins,grid]=await Promise.all([
+    const [fe,fp,cp,ez,pins,grid,fs]=await Promise.all([
       rootGet('cup-foundation/footingEdits'),rootGet('cup-foundation/footingPours'),rootGet('cup-foundation/pours'),
-      rootGet('embed-tracker/zones'),rootGet('embed-tracker/pins'),rootGet('embed-tracker/grid')]);
-    DATA.footEdits=fe||{}; DATA.footingPours=fp||{}; DATA.cupPours=cp||{}; DATA.etZones=ez||{}; DATA.pins=pins||{}; DATA.grid=grid;
+      rootGet('embed-tracker/zones'),rootGet('embed-tracker/pins'),rootGet('embed-tracker/grid'),rootGet('footings')]);
+    DATA.footEdits=fe||{}; DATA.footingPours=fp||{}; DATA.cupPours=cp||{}; DATA.etZones=ez||{}; DATA.pins=pins||{}; DATA.grid=grid; DATA.footStatus=fs||{};
     applyGrid(); if(M.base)buildFootings(); refreshPours();
     if(onMap()){ renderLayerPanel(); renderDock(); repaint(); }
     toast('Footing map resynced · '+(M.footings?M.footings.filter(f=>!f.del).length:0)+' footings · '+Object.keys(DATA.pins).length+' embeds','ok');
@@ -781,7 +782,8 @@ function toggleGridSrc(){ /* single real digitized grid now — no source toggle
 window.toggleGridSrc=toggleGridSrc;
 window.toggleSnap=toggleSnap;
 function pourOf(f){ const pid=DATA.footingPours[f.no]; return pid&&_poursCache[pid]?_poursCache[pid]:null; }
-function footColor(f){ const p=pourOf(f); if(M.colorMode==='sequence'){ if(p&&p.sequence){ const i=parseInt(p.sequence); return SEQPAL[(isNaN(i)?0:i)%SEQPAL.length]; } return '#566072'; } if(p)return POURCOL[p.status]||'#566072'; return TYPECOL(f.type); }
+function footDone(f){ return !!(DATA.footStatus && DATA.footStatus['fnd'+f.no]==='DONE'); }   // per-footing complete (shared CUP status)
+function footColor(f){ if(footDone(f))return '#34d399'; const p=pourOf(f); if(M.colorMode==='sequence'){ if(p&&p.sequence){ const i=parseInt(p.sequence); return SEQPAL[(isNaN(i)?0:i)%SEQPAL.length]; } return '#5b6b86'; } if(p)return POURCOL[p.status]||'#5b6b86'; return TYPECOL(f.type); }
 function seqMatch(f){ if(M.seqFilter==='ALL')return true; const p=pourOf(f); const s=p?String(p.sequence):''; return ('Seq '+s)===M.seqFilter||(M.seqFilter==='Seq CUP'&&s.toUpperCase()==='CUP'); }
 
 function computePlan(){ /* world plan dims (M.planW/H) come from buildGeo; fit() does the rest */ }
@@ -817,7 +819,7 @@ function renderMap(b){
       <span class="mono" style="font-size:10px;color:#5B636F">SEQUENCE</span>
       <div style="display:flex;gap:6px">${seqs.map(s=>`<button onclick="setSeq('${s}')" style="padding:5px 12px;border-radius:7px;font-size:11px;font-weight:600;cursor:pointer;color:${M.seqFilter===s?'#fff':'#8A92A0'};background:${M.seqFilter===s?'rgba(139,92,246,.22)':'rgba(255,255,255,.04)'};border:1px solid ${M.seqFilter===s?'rgba(139,92,246,.4)':'rgba(255,255,255,.08)'}">${s}</button>`).join('')}</div>
       <div style="flex:1"></div>
-      <div style="display:flex;gap:14px">${[['#22C55E','Complete'],['#F59E0B','In progress'],['#3B82F6','Scheduled'],['#EF4444','RFI hold'],['#566072','Unassigned']].map(g=>`<div style="display:flex;align-items:center;gap:5px"><span style="width:9px;height:9px;border-radius:2px;background:${g[0]}"></span><span style="font-size:10.5px;color:#8A92A0">${g[1]}</span></div>`).join('')}</div>
+      <div style="display:flex;gap:14px;flex-wrap:wrap">${[['#34d399','Complete'],['#fbbf24','In progress'],['#38bdf8','Scheduled'],['#EF4444','RFI hold'],['#ec4899','Spread ftg'],['#a78bfa','Pile cap'],['#5b6b86','Grade beam']].map(g=>`<div style="display:flex;align-items:center;gap:5px"><span style="width:9px;height:9px;border-radius:2px;background:${g[0]}"></span><span style="font-size:10.5px;color:#8A92A0">${g[1]}</span></div>`).join('')}</div>
     </div>
     <div style="flex:1;display:flex;min-height:0;position:relative">
       <div id="canvaswrap" style="flex:1;position:relative;overflow:hidden;background:#090C11">
@@ -1120,16 +1122,17 @@ function drawFootings(ctx){ const isoOn=!!M.selPour, W=M.box.w, H=M.box.h;
   for(const f of M.footings){ if(f.del)continue; const pid=DATA.footingPours[f.no];
     const p=pid&&_poursCache[pid]?_poursCache[pid]:null, seq=p?String(p.sequence):'';   // single pourOf
     const visible=M.seqFilter==='ALL'||('Seq '+seq)===M.seqFilter||(M.seqFilter==='Seq CUP'&&seq.toUpperCase()==='CUP');
-    const col=M.colorMode==='sequence'?(p&&p.sequence?SEQPAL[(isNaN(parseInt(p.sequence))?0:parseInt(p.sequence))%SEQPAL.length]:'#566072'):(p?POURCOL[p.status]||'#566072':TYPECOL(f.type));
+    const done=footDone(f);   // per-footing complete (shared CUP status) — wins over pour/type color
+    const col=done?'#34d399':(M.colorMode==='sequence'?(p&&p.sequence?SEQPAL[(isNaN(parseInt(p.sequence))?0:parseInt(p.sequence))%SEQPAL.length]:'#5b6b86'):(p?POURCOL[p.status]||'#5b6b86':TYPECOL(f.type)));
     const dim=isoOn&&M.selPour!==pid; const hot=M.hovPour===pid||(M.hovFoot&&M.hovFoot===f.no);
     const alpha=(!visible?0.05:dim?0.16:1)*srchA('foot',f.no);
     if(f.isBeam&&f.beam){ const p1=S(f.beam.x1,f.beam.y1),p2=S(f.beam.x2,f.beam.y2);
       if(Math.max(p1.x,p2.x)<-30||Math.max(p1.y,p2.y)<-30||Math.min(p1.x,p2.x)>W+30||Math.min(p1.y,p2.y)>H+30)continue;
-      ctx.globalAlpha=alpha*0.6;ctx.strokeStyle='rgba(120,140,170,.5)';ctx.lineWidth=Math.max(1.4,(f.w*0.5)*M.view.s);ctx.lineCap='round';ctx.beginPath();ctx.moveTo(p1.x,p1.y);ctx.lineTo(p2.x,p2.y);ctx.stroke();ctx.globalAlpha=1;continue; }
+      ctx.globalAlpha=alpha*(done?0.9:0.6);ctx.strokeStyle=done?'#10b981':'rgba(120,140,170,.5)';ctx.lineWidth=Math.max(1.4,(f.w*0.5)*M.view.s);ctx.lineCap='round';ctx.beginPath();ctx.moveTo(p1.x,p1.y);ctx.lineTo(p2.x,p2.y);ctx.stroke();ctx.globalAlpha=1;continue; }
     const s=S(f.cx,f.cy),hw=Math.max(2,(f.w/2)*M.view.s),hh=Math.max(2,(f.h/2)*M.view.s);
     if(s.x+hw<-30||s.y+hh<-30||s.x-hw>W+30||s.y-hh>H+30)continue;
     ctx.globalAlpha=alpha; const sel=M.sel&&M.sel.kind==='foot'&&M.sel.id===f.no;
-    ctx.fillStyle=hexA(col,hot?0.95:(pid?0.7:0.46)); ctx.strokeStyle=sel?'#fff':hexA(col,hot?1:0.66); ctx.lineWidth=sel?2:1;
+    ctx.fillStyle=hexA(col,hot?0.95:(done?0.9:(pid?0.7:0.46))); ctx.strokeStyle=sel?'#fff':(done?'#10b981':hexA(col,hot?1:0.66)); ctx.lineWidth=sel?2:(done?1.4:1);
     if(M.hovFoot===f.no){ctx.shadowColor=hexA(col,.95);ctx.shadowBlur=9;} ctx.beginPath();rr(ctx,s.x-hw,s.y-hh,hw*2,hh*2,1.5);ctx.fill();ctx.shadowBlur=0;ctx.stroke();
     if(M.layers.rfi&&_footRFI[f.no]){ ctx.strokeStyle=RFI_CYAN;ctx.lineWidth=2;ctx.beginPath();rr(ctx,s.x-hw,s.y-hh,hw*2,hh*2,1.5);ctx.stroke();   // RFI indicator = cyan outline + a constant-size corner badge (clearer than a faint tint, esp. for a whole family)
       const mx=s.x-hw,my=s.y-hh; ctx.beginPath();ctx.arc(mx,my,5,0,6.2832);ctx.fillStyle=RFI_CYAN;ctx.fill();ctx.lineWidth=1.5;ctx.strokeStyle='#0B0E13';ctx.stroke(); ctx.fillStyle='#06202a';ctx.font='700 7px Inter,system-ui,sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText('?',mx,my+0.5);ctx.textAlign='left';ctx.textBaseline='alphabetic'; }

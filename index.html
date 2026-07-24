@@ -113,6 +113,7 @@ const APP_URLS = {
   cup:"https://dyap123.github.io/cup-dashboard/", cupLive:"https://dyap123.github.io/cup-dashboard/?view=live",
   embed:"https://dyap123.github.io/embed-tracker/", tools:"https://dyap123.github.io/tool-tracker/",
   super:"https://dyap123.github.io/look-ahead/", attend:"https://dyap123.github.io/foreman-attendance/",
+  takeoff:"https://dyap123.github.io/onklooth-takeoff/",
 };
 // MiniMax copilot (Anthropic-compatible) — key shared at RTDB config/minimax_key
 const MM_URL='https://api.minimax.io/anthropic/v1/messages', MM_MODEL='MiniMax-M2.7';
@@ -147,6 +148,7 @@ const NAV=[
   {key:'tools',label:'Inventory',icon:'inventory_2'},
   {key:'rfis',label:'RFIs',icon:'help_center'},
   {key:'pours',label:'Pours',icon:'water_drop'},
+  {key:'takeoff',label:'Takeoff',icon:'calculate'},
   {key:'submittals',label:'Submittals',icon:'description'},
   {key:'attendance',label:'Attendance',icon:'groups'},
   {key:'admin',label:'Admin',icon:'admin_panel_settings',adminOnly:true},
@@ -492,9 +494,19 @@ function renderBody(){
   else if(t==='rfis') b.innerHTML=rfiHTML();
   else if(t==='pours') b.innerHTML=poursHTML();
   else if(t==='admin') b.innerHTML=adminHTML();
+  else if(t==='takeoff') b.innerHTML=takeoffHTML();
   else b.innerHTML=otherHTML(t);
   applyTopSearch();
 }
+function takeoffHTML(){ return `<div style="position:absolute;inset:0;display:flex;flex-direction:column;background:#0B0E13">
+  <div style="display:flex;align-items:center;gap:10px;padding:9px 16px;border-bottom:1px solid rgba(255,255,255,.08);background:#12151c">
+    <span class="ms" style="font-size:19px;color:#06B6D4">calculate</span>
+    <div style="font-size:13px;font-weight:650">OnKlooth Takeoff</div>
+    <div class="mono" style="font-size:9px;color:#8A92A0;letter-spacing:.14em;text-transform:uppercase">Estimating · Calculators</div>
+    <a href="${APP_URLS.takeoff}" target="_blank" rel="noopener" style="margin-left:auto;display:inline-flex;align-items:center;gap:5px;font-size:12px;color:#06B6D4;text-decoration:none">Open full<span class="ms" style="font-size:15px">open_in_new</span></a>
+  </div>
+  <iframe src="${APP_URLS.takeoff}" title="OnKlooth Takeoff" style="flex:1;width:100%;border:0;display:block;background:#0a1017"></iframe>
+</div>`; }
 
 /* ---- shared UI ---- */
 function toast(m,k){ const h=document.getElementById('toast'); const e=document.createElement('div'); e.className='toast '+(k||''); e.textContent=m; h.appendChild(e); setTimeout(()=>{e.style.opacity='0';e.style.transition='opacity .3s';setTimeout(()=>e.remove(),300);},2600); }

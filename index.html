@@ -12,6 +12,9 @@
 <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-database-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-check-compat.js"></script>
+<script>window.OY_APP_NAME='Command Center';</script>
+<script src="vendor/openyap-core/openyap-core.js"></script>
 <style>
   *{box-sizing:border-box}
   html{overscroll-behavior:none}   /* stop trackpad two-finger horizontal swipe from triggering browser back/forward (blank "error" page) while panning the map */
@@ -107,12 +110,13 @@ const FIREBASE_CONFIG = {
   databaseURL: "https://gen-lang-client-0119642855-default-rtdb.firebaseio.com",
   appId:       "REPLACE_WITH_APP_ID",
 };
-const DBURL = FIREBASE_CONFIG.databaseURL;
+const DBURL = oy.config.databaseURL;   // openyap-core owns the (new secured project) config; FIREBASE_CONFIG below is now unused
 const RFI_API_URL = "REPLACE_WITH_APPS_SCRIPT_EXEC_URL";
 const APP_URLS = {
   cup:"https://dyap123.github.io/cup-dashboard/", cupLive:"https://dyap123.github.io/cup-dashboard/?view=live",
   embed:"https://dyap123.github.io/embed-tracker/", tools:"https://dyap123.github.io/tool-tracker/",
   super:"https://dyap123.github.io/look-ahead/", attend:"https://dyap123.github.io/foreman-attendance/",
+  takeoff:"https://dyap123.github.io/onklooth-takeoff/",
 };
 // MiniMax copilot (Anthropic-compatible) — key shared at RTDB config/minimax_key
 const MM_URL='https://api.minimax.io/anthropic/v1/messages', MM_MODEL='MiniMax-M2.7';
@@ -120,14 +124,15 @@ const MM_URL='https://api.minimax.io/anthropic/v1/messages', MM_MODEL='MiniMax-M
 /* ---- FIREBASE ------------------------------------------------------------- */
 let db=null, auth=null, AUTH_OK=false;
 function initFirebase(){ try{
-  if(!firebase.apps.length) firebase.initializeApp(FIREBASE_CONFIG);
-  db=firebase.database(); AUTH_OK=/^AIza/.test(FIREBASE_CONFIG.apiKey||""); if(AUTH_OK) auth=firebase.auth();
-  return true; }catch(e){ console.error("FB init",e); return false; } }
+  oy.init();                                   // openyap-core: initializeApp + App Check + canonical config
+  db=oy.db; auth=oy.auth; AUTH_OK=oy.configOk;  // AUTH_OK flips true once the real apiKey is set in openyap-core
+  return !!db; }catch(e){ console.error("FB init",e); return false; } }
 const CC="command-center/";
 const ccRef=p=>db.ref(CC+p), ccSet=(p,d)=>db.ref(CC+p).set(d), ccUpdate=(p,d)=>db.ref(CC+p).update(d);
 const ccPush=(p,d)=>db.ref(CC+p).push(d), ccGet=p=>db.ref(CC+p).once('value').then(s=>s.val()), ccListen=(p,cb)=>db.ref(CC+p).on('value',s=>cb(s.val()));
 const rootListen=(p,cb)=>db.ref(p).on('value',s=>cb(s.val())), rootGet=p=>db.ref(p).once('value').then(s=>s.val());
 const rootSet=(p,d)=>db.ref(p).set(d), rootUpdate=(p,d)=>db.ref(p).update(d), rootRemove=p=>db.ref(p).remove();
+const idToken=()=> (oy.auth&&oy.auth.currentUser)? oy.auth.currentUser.getIdToken().catch(()=>null) : Promise.resolve(null);  // for authenticated RTDB REST reads
 const safeKey=k=>String(k).replace(/[.$#\[\]\/]/g,'_');
 const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const hexA=(h,a)=>{ if(!h||h[0]!=='#')return h; const n=parseInt(h.slice(1),16); return `rgba(${(n>>16)&255},${(n>>8)&255},${n&255},${a})`; };
@@ -147,9 +152,10 @@ const NAV=[
   {key:'tools',label:'Inventory',icon:'inventory_2'},
   {key:'rfis',label:'RFIs',icon:'help_center'},
   {key:'pours',label:'Pours',icon:'water_drop'},
+  {key:'takeoff',label:'Takeoff',icon:'calculate'},
   {key:'submittals',label:'Submittals',icon:'description'},
   {key:'attendance',label:'Attendance',icon:'groups'},
-  {key:'admin',label:'Admin',icon:'admin_panel_settings',adminOnly:true},
+  {key:'admin',label:'People',icon:'manage_accounts',adminOnly:true},
 ];
 function roleObj(k){ return ROLES.find(r=>r.key===k)||ROLES[0]; }
 let ME={uid:null,email:null,name:null,role:null};
@@ -164,8 +170,8 @@ const CAP={
 let EDIT_LOCKED=true;
 function can(cap){ if(EDIT_LOCKED&&cap!=='adminUsers')return false; return (CAP[cap]||[]).includes(realRoleKey()); }
 function canView(cap){ if(EDIT_LOCKED&&cap!=='adminUsers')return false; return (CAP[cap]||[]).includes(activeRole()); }
-function toggleLock(){ if(EDIT_LOCKED){ openUnlockModal(); return; }
-  EDIT_LOCKED=true; toast('Editing locked','ok'); renderTopbar(); if(STATE.screen==='app'){ renderRail(); renderBody(); } }
+function toggleLock(){ EDIT_LOCKED=!EDIT_LOCKED;   // pure view-lock now; real security is the role claim + RTDB rules
+  toast(EDIT_LOCKED?'Editing locked':'Editing unlocked','ok'); renderTopbar(); if(STATE.screen==='app'){ renderRail(); renderBody(); } }
 window.toggleLock=toggleLock;
 /* Nice PIN pad to unlock editing — mirrors the login PIN card (replaces the old prompt()). */
 let _unlockPin='';
@@ -213,7 +219,7 @@ try{ const pref=localStorage.getItem('cc_rail_collapsed'); STATE.railCollapsed =
 /* ---- LIVE DATA ------------------------------------------------------------ */
 const DATA={ footEdits:{},footingPours:{},footStatus:{},cupPours:{},poursUser:{},etZones:{},pins:{},grid:null,
   rfi:{},markups:{},inspections:{},calib:{dx:0,dy:0,sx:1,sy:1},mapGrid:null,feed:{},
-  tools:{},att:{foremen:{},members:{},areas:{},dates:[],date:'',records:{},loaded:false}, users:{}, schedule:null,
+  tools:{},att:{foremen:{},members:{},areas:{},dates:[],date:'',records:{},loaded:false}, users:{}, pending:{}, schedule:null,
   superSched:{projects:{},meta:{},companies:{},holidays:{}} };
 let _poursCache={};
 
@@ -222,22 +228,17 @@ let _poursCache={};
    ============================================================================ */
 function boot(){
   if(!initFirebase()){ document.getElementById('root').innerHTML='<div class="full"><span class="ms">error</span>Firebase failed to initialize.</div>'; return; }
-  startLegacySync();
-  loadDriveRFIs();
-  if(!AUTH_OK){ STATE.screen='login'; STATE.authStep='roles'; render(); return; }
-  auth.onAuthStateChanged(async u=>{
-    if(!u){ ME={uid:null,email:null,name:null,role:null}; STATE.screen='login'; STATE.authStep='signin'; render(); return; }
-    ME.uid=u.uid; ME.email=u.email; ME.name=u.displayName||u.email;
-    let rec=null; try{ rec=await ccGet('users/'+u.uid); }catch(e){}
-    if(!rec){ const any=await ccGet('users').catch(()=>({})); if(!any){ try{ await ccSet('users/'+u.uid,{email:u.email,role:'Admin',createdAt:Date.now()}); rec={role:'Admin'}; }catch(e){} } }
-    if(!rec||!rec.role){ ME.role=null; STATE.screen='login'; STATE.authStep='norole'; render(); return; }
-    ME.role=rec.role; STATE.viewRole=realRoleKey();
-    loginTransition(()=>{ STATE.screen='app'; startCCSync(); render(); });
+  // openyap-core owns auth: it renders the sign-in / access-pending gate and resolves
+  // onReady only when the user is signed in AND carries a role claim (Admin|Super|PM|PE).
+  oy.ensureAuth().catch(e=>console.warn('[oy] auth',e&&e.message));
+  oy.onReady(()=>{
+    const m=oy.me(); ME.uid=m.uid; ME.email=m.email; ME.name=m.name; ME.role=m.role;  // role = signed custom claim
+    STATE.viewRole=realRoleKey();
+    EDIT_LOCKED=false;                 // writes are gated by the role claim + RTDB rules now, not a client PIN
+    startLegacySync(); loadDriveRFIs(); startCCSync();
+    loginTransition(()=>{ STATE.screen='app'; render(); });
   });
 }
-function previewEnter(){ const m={admin:'Admin',super:'Super',pm:'PM',pe:'PE'};
-  ME={uid:null,email:'preview@site',name:'Preview',role:m[STATE.pendingRole]||'PE'};
-  loginTransition(()=>{ STATE.viewRole=STATE.pendingRole; STATE.screen='app'; STATE.activeTab='map'; startCCSync(); render(); }); }   // preview mode still needs the command-center listeners (rfi/markups/inspections) or nothing loads/syncs on refresh
 /* Cinematic hand-off from login → app: glow burst + zoom-blur the card out, then zoom the app in. */
 function loginTransition(then){
   const wrap=document.getElementById('loginWrap');
@@ -273,7 +274,7 @@ function startLegacySync(){ if(_legacy)return; _legacy=true;
   rootListen('foreman-attendance/foremen',v=>{ DATA.att.foremen=v||{}; if(STATE.activeTab==='attendance')renderBody(); });
   rootListen('foreman-attendance/members',v=>{ DATA.att.members=v||{}; });
   rootListen('foreman-attendance/areas',v=>{ DATA.att.areas=v||{}; });
-  fetch(DBURL+'/foreman-attendance/attendance.json?shallow=true').then(r=>r.json()).then(d=>{ DATA.att.dates=Object.keys(d||{}).sort().reverse(); DATA.att.date=DATA.att.dates[0]||''; DATA.att.loaded=true; if(DATA.att.date) loadAttDay(DATA.att.date); else softUpdate(); }).catch(()=>{ DATA.att.loaded=true; });
+  idToken().then(t=>fetch(DBURL+'/foreman-attendance/attendance.json?shallow=true'+(t?'&auth='+t:'')).then(r=>r.json()).then(d=>{ DATA.att.dates=Object.keys(d||{}).sort().reverse(); DATA.att.date=DATA.att.dates[0]||''; DATA.att.loaded=true; if(DATA.att.date) loadAttDay(DATA.att.date); else softUpdate(); }).catch(()=>{ DATA.att.loaded=true; }));
 }
 function startCCSync(){ if(_cc)return; _cc=true;
   ccListen('rfi',v=>{ DATA.rfi=v||{}; buildFootRFI(); if(onMap()){renderRfiTray();renderLayerPanel();repaint();} if(STATE.activeTab==='rfis')renderBody(); softUpdate(); });
@@ -284,9 +285,10 @@ function startCCSync(){ if(_cc)return; _cc=true;
   ccListen('feed',v=>{ DATA.feed=v||{}; if(STATE.activeTab==='dashboard')renderBody(); });
   ccListen('schedule',v=>{ DATA.schedule=v; if(STATE.activeTab==='schedule')renderBody(); });
   if(ME.uid){ ccListen('prefs/'+ME.uid,v=>{ if(v&&v.layers){ Object.assign(M.layers,v.layers); if(onMap()){renderLayerPanel();repaint();} } });
-              ccListen('users',v=>{ DATA.users=v||{}; if(STATE.activeTab==='admin')renderBody(); }); }
+              ccListen('users',v=>{ DATA.users=v||{}; if(STATE.activeTab==='admin')renderBody(); });
+              if(realRoleKey()==='admin') ccListen('access_requests',v=>{ DATA.pending=v||{}; if(STATE.activeTab==='admin')renderBody(); }); }
 }
-function loadAttDay(date){ DATA.att.date=date; fetch(DBURL+'/foreman-attendance/attendance/'+date+'.json').then(r=>r.json()).then(d=>{ DATA.att.records=d||{}; if(STATE.activeTab==='attendance')renderBody(); softUpdate(); }).catch(()=>{}); }
+function loadAttDay(date){ DATA.att.date=date; idToken().then(t=>fetch(DBURL+'/foreman-attendance/attendance/'+date+'.json'+(t?'?auth='+t:'')).then(r=>r.json()).then(d=>{ DATA.att.records=d||{}; if(STATE.activeTab==='attendance')renderBody(); softUpdate(); }).catch(()=>{})); }
 window.loadAttDay=loadAttDay;
 // a real pour has content; bare/empty stray zones ("ghost pours") are filtered out
 function realPour(z){ return z && ( z.name || z.cy || z.area || z.sequence!=null || z.pour!=null || z.mix || (Array.isArray(z.points)&&z.points.length>=3) || typeof z.x==='number' ); }
@@ -383,7 +385,7 @@ function renderLogin(){
     </div></div>`;
 }
 function pickRole(k){ setS({pendingRole:k}); if(AUTH_OK){ setS({authStep:'signin'}); } else { setS({authStep:'pin',pinEntry:''}); } render(); }
-const PREVIEW_PIN='050103', PIN_LEN=PREVIEW_PIN.length;
+const PREVIEW_PIN='', PIN_LEN=6;   // legacy shared PIN removed — auth is real now; only feeds now-dead login-PIN code
 function pinDotsHTML(){ const n=STATE.pinEntry.length;
   return Array.from({length:PIN_LEN},(_,i)=>`<div style="width:12px;height:12px;border-radius:50%;border:1px solid ${i<n?'transparent':'rgba(255,255,255,.2)'};background:${i<n?'linear-gradient(135deg,#8B5CF6,#D946EF)':'transparent'};transition:.15s"></div>`).join(''); }
 function syncPinDots(){ const d=document.getElementById('pinDots'); if(d) d.innerHTML=pinDotsHTML(); }
@@ -392,7 +394,7 @@ function pinTap(d){ let e=STATE.pinEntry;
   if(d==='back'){ setS({pinEntry:e.slice(0,-1)}); syncPinDots(); return; }
   if(e.length>=PIN_LEN) return;
   e+=d; setS({pinEntry:e}); syncPinDots();
-  if(e.length===PIN_LEN){ if(e===PREVIEW_PIN) setTimeout(()=>previewEnter(),200); else setTimeout(pinReject,170); } }
+  if(e.length===PIN_LEN){ setTimeout(pinReject,170); } }   // legacy PIN login disabled — openyap-core owns sign-in
 function pinReject(){ const c=document.getElementById('pinCard'); if(c){ c.style.animation='oyShake .4s'; setTimeout(()=>{ if(c)c.style.animation=''; },420); } setS({pinEntry:''}); syncPinDots(); }
 function pinKey(ev){ if(STATE.screen!=='login'||STATE.authStep!=='pin') return;
   if(ev.key>='0'&&ev.key<='9'){ ev.preventDefault(); pinTap(ev.key); }
@@ -401,11 +403,11 @@ function pinKey(ev){ if(STATE.screen!=='login'||STATE.authStep!=='pin') return;
 window.addEventListener('keydown',pinKey);
 window.pickRole=pickRole; window.pinTap=pinTap; window.setS=setS; window.render=render;
 function siErr(m){ const e=document.getElementById('siErr'); if(e)e.textContent=m||''; }
-function doGoogle(){ const p=new firebase.auth.GoogleAuthProvider(); auth.signInWithPopup(p).catch(e=>siErr(e.message)); }
+function doGoogle(){ oy.signInGoogle().catch(e=>siErr(e.message)); }
 function doEmail(m){ const em=(document.getElementById('siEmail').value||'').trim(), pw=document.getElementById('siPass').value;
   if(!em||!pw)return siErr('Email and password required');
-  (m==='up'?auth.createUserWithEmailAndPassword(em,pw):auth.signInWithEmailAndPassword(em,pw)).catch(e=>siErr(e.message)); }
-function doSignOut(){ if(auth)auth.signOut(); else { ME={uid:null,email:null,name:null,role:null}; setS({screen:'login',authStep:'roles'}); render(); } }
+  oy.signInEmail(em,pw,{create:m==='up'}).catch(e=>siErr(e.message)); }
+function doSignOut(){ oy.signOut(); }
 window.doGoogle=doGoogle; window.doEmail=doEmail; window.doSignOut=doSignOut;
 
 /* ============================================================================
@@ -492,9 +494,19 @@ function renderBody(){
   else if(t==='rfis') b.innerHTML=rfiHTML();
   else if(t==='pours') b.innerHTML=poursHTML();
   else if(t==='admin') b.innerHTML=adminHTML();
+  else if(t==='takeoff') b.innerHTML=takeoffHTML();
   else b.innerHTML=otherHTML(t);
   applyTopSearch();
 }
+function takeoffHTML(){ return `<div style="position:absolute;inset:0;display:flex;flex-direction:column;background:#0B0E13">
+  <div style="display:flex;align-items:center;gap:10px;padding:9px 16px;border-bottom:1px solid rgba(255,255,255,.08);background:#12151c">
+    <span class="ms" style="font-size:19px;color:#06B6D4">calculate</span>
+    <div style="font-size:13px;font-weight:650">OnKlooth Takeoff</div>
+    <div class="mono" style="font-size:9px;color:#8A92A0;letter-spacing:.14em;text-transform:uppercase">Estimating · Calculators</div>
+    <a href="${APP_URLS.takeoff}" target="_blank" rel="noopener" style="margin-left:auto;display:inline-flex;align-items:center;gap:5px;font-size:12px;color:#06B6D4;text-decoration:none">Open full<span class="ms" style="font-size:15px">open_in_new</span></a>
+  </div>
+  <iframe src="${APP_URLS.takeoff}" title="OnKlooth Takeoff" style="flex:1;width:100%;border:0;display:block;background:#0a1017"></iframe>
+</div>`; }
 
 /* ---- shared UI ---- */
 function toast(m,k){ const h=document.getElementById('toast'); const e=document.createElement('div'); e.className='toast '+(k||''); e.textContent=m; h.appendChild(e); setTimeout(()=>{e.style.opacity='0';e.style.transition='opacity .3s';setTimeout(()=>e.remove(),300);},2600); }
@@ -705,7 +717,7 @@ function rfiWorldPoly(r){
   try{ return convexHull(mem.map(f=>[f.cx,f.cy]),26); }catch(_){ return null; } }
 // RFI edits require unlocked editing — if locked, pop the PIN pad AND remember the action so it resumes after unlock.
 let _afterUnlock=null;
-function requireRfiEdit(retry){ if(can('rfiEdit'))return true; if(EDIT_LOCKED){ _afterUnlock=(typeof retry==='function')?retry:null; toast('Unlock editing first — then it’ll continue','info'); openUnlockModal(); } else toast('Your role can’t edit RFIs','warn'); return false; }
+function requireRfiEdit(retry){ if(can('rfiEdit'))return true; if(EDIT_LOCKED){ toast('Editing is locked — tap the lock to enable','info'); } else toast('Your role can’t edit RFIs','warn'); return false; }
 const SEQPAL=['#38bdf8','#22d3ee','#a78bfa','#fbbf24','#f97316','#2dd4bf','#0ea5e9','#eab308','#a855f7','#ef4444'];   // aligned to CUP sequence hues; no green (green now = complete)
 const PIN_COL={installed:'#22C55E',todo:'#EF4444',next:'#F59E0B'};
 const INSP_COL={'':'#6b7691',READY:'#F59E0B',PASS:'#22C55E',FAIL:'#EF4444'};
@@ -1997,16 +2009,27 @@ window.exportAtt=exportAtt;
    ADMIN
    ============================================================================ */
 function adminHTML(){ if(realRoleKey()!=='admin')return `<div class="full"><span class="ms">lock</span>Admins only.</div>`;
-  const rows=Object.entries(DATA.users||{}).map(([uid,u])=>`<tr><td style="font-weight:600">${esc(u.email||uid)}</td><td><select class="fld" onchange="setUserRole('${uid}',this.value)">${['Admin','Super','PM','PE'].map(r=>`<option ${u.role===r?'selected':''}>${r}</option>`).join('')}</select></td><td class="mono" style="font-size:11px;color:#5B636F">${esc(uid)}</td><td><button class="ghostbtn" onclick="removeUser('${uid}')"><span class="ms" style="font-size:14px">delete</span></button></td></tr>`).join('')||'<tr><td colspan="4" style="text-align:center;color:#5B636F;padding:18px">No users yet.</td></tr>';
-  return `<div style="padding:22px;animation:oyFade .35s ease"><div style="display:flex;align-items:center;gap:12px;margin-bottom:18px"><div style="font-size:17px;font-weight:650">Admin</div><div style="flex:1"></div>${AUTH_OK?`<button class="ghostbtn" onclick="enroll2FA()"><span class="ms" style="font-size:15px">security</span>Enroll my 2FA</button>`:''}</div>
-    <div class="card" style="padding:16px;margin-bottom:16px"><div style="font-size:13px;font-weight:600;margin-bottom:4px">Grant a user a role</div><div style="font-size:12px;color:#7A8290;margin-bottom:10px">Users sign in once to get a uid (shown on their "Almost there" screen).</div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap"><input class="fld" id="auU" placeholder="user uid" style="flex:2;min-width:200px"><input class="fld" id="auE" placeholder="email (label)" style="flex:2;min-width:160px"><select class="fld" id="auR">${['PE','PM','Super','Admin'].map(r=>`<option>${r}</option>`).join('')}</select><button class="btn primary grad" onclick="grantUser()">Grant</button></div></div>
-    <div class="card" style="overflow:hidden;padding:0"><table class="dt"><thead><tr><th>Email</th><th>Role</th><th>UID</th><th></th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+  const R4=['Admin','Super','PM','PE'];
+  const pend=Object.entries(DATA.pending||{});
+  const pendCards=pend.map(([uid,p])=>`<div class="card" style="padding:12px 14px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:8px">
+      <div style="flex:1;min-width:180px"><div style="font-weight:600;font-size:13px">${esc(p.email||p.name||uid)}</div><div class="mono" style="font-size:10px;color:#5B636F">${esc(uid)}</div></div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">${R4.map(r=>`<button class="btn" style="padding:6px 11px;font-size:11.5px" onclick="grantPending('${uid}','${r}')">Make ${r}</button>`).join('')}<button class="ghostbtn" title="Dismiss request" onclick="dismissPending('${uid}')"><span class="ms" style="font-size:14px">close</span></button></div></div>`).join('');
+  const pendBlock=pend.length?`<div style="margin-bottom:20px"><div style="font-size:13px;font-weight:600;margin-bottom:9px;display:flex;align-items:center;gap:7px"><span class="ms" style="font-size:17px;color:#F59E0B">how_to_reg</span>Pending access · ${pend.length}</div>${pendCards}</div>`:'';
+  const rows=Object.entries(DATA.users||{}).map(([uid,u])=>`<tr><td style="font-weight:600">${esc(u.email||uid)}</td><td><select class="fld" onchange="setUserRole('${uid}',this.value)">${R4.map(r=>`<option ${u.role===r?'selected':''}>${r}</option>`).join('')}</select></td><td class="mono" style="font-size:11px;color:#5B636F">${esc(uid)}</td><td><button class="ghostbtn" title="Revoke access" onclick="removeUser('${uid}')"><span class="ms" style="font-size:14px">person_remove</span></button></td></tr>`).join('')||'<tr><td colspan="4" style="text-align:center;color:#5B636F;padding:18px">No one granted yet.</td></tr>';
+  return `<div style="padding:22px;animation:oyFade .35s ease"><div style="display:flex;align-items:center;gap:12px;margin-bottom:18px"><div style="font-size:17px;font-weight:650">People</div><div style="flex:1"></div>${AUTH_OK?`<button class="ghostbtn" onclick="enroll2FA()"><span class="ms" style="font-size:15px">security</span>Enroll my 2FA</button>`:''}</div>
+    ${pendBlock}
+    <div style="font-size:13px;font-weight:600;margin-bottom:9px">Team · ${Object.keys(DATA.users||{}).length}</div>
+    <div class="card" style="overflow:hidden;padding:0;margin-bottom:16px"><table class="dt"><thead><tr><th>Email</th><th>Role</th><th>UID</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
+    <div class="card" style="padding:16px"><div style="font-size:13px;font-weight:600;margin-bottom:4px">Add someone by email</div><div style="font-size:12px;color:#7A8290;margin-bottom:10px">They must have signed in at least once — or just wait for them to appear under Pending above.</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap"><input class="fld" id="auE" placeholder="email@company.com" style="flex:2;min-width:200px"><select class="fld" id="auR">${['PE','PM','Super','Admin'].map(r=>`<option>${r}</option>`).join('')}</select><button class="btn primary grad" onclick="grantUser()">Grant</button></div></div></div>`;
 }
-function setUserRole(uid,r){ ccUpdate('users/'+uid,{role:r}).then(()=>toast('Role updated','ok')).catch(e=>toast(e.message,'err')); }
-function grantUser(){ const u=document.getElementById('auU').value.trim(),e=document.getElementById('auE').value.trim(),r=document.getElementById('auR').value;if(!u)return toast('uid required','warn');ccSet('users/'+u,{email:e,role:r,createdAt:Date.now()}).then(()=>toast('Granted '+r,'ok')).catch(x=>toast(x.message,'err')); }
-function removeUser(uid){ if(uid===ME.uid)return toast("Can't remove yourself",'warn');if(!confirm('Remove this user?'))return;ccRef('users/'+uid).remove().then(()=>toast('Removed','ok')); }
-window.setUserRole=setUserRole; window.grantUser=grantUser; window.removeUser=removeUser;
+// Roles are Firebase custom claims — only the admin-only setRole function may set them (it also mirrors the users registry). The user re-signs in (or getIdToken(true)) to pick up a new role.
+function setUserRole(uid,r){ oy.setRole(uid,r).then(()=>toast('Role set to '+r+' — they re-sign in to apply','ok')).catch(e=>toast(e.message,'err')); }
+function grantPending(uid,r){ oy.setRole(uid,r).then(()=>toast('Granted '+r,'ok')).catch(e=>toast(e.message,'err')); }
+function dismissPending(uid){ if(!confirm('Dismiss this access request?'))return; ccRef('access_requests/'+uid).remove().then(()=>toast('Dismissed','ok')).catch(e=>toast(e.message,'err')); }
+function grantUser(){ const em=document.getElementById('auE').value.trim(),r=document.getElementById('auR').value;if(!em)return toast('Email required','warn');oy.setRole(em,r).then(()=>{toast('Granted '+r,'ok');const el=document.getElementById('auE');if(el)el.value='';}).catch(x=>toast(x.message,'err')); }
+function removeUser(uid){ if(uid===ME.uid)return toast("Can't revoke yourself",'warn');if(!confirm('Revoke this person’s access?'))return;oy.setRole(uid,null).then(()=>toast('Access revoked','ok')).catch(e=>toast(e.message,'err')); }
+window.setUserRole=setUserRole; window.grantUser=grantUser; window.removeUser=removeUser; window.grantPending=grantPending; window.dismissPending=dismissPending;
 async function enroll2FA(){ if(!auth||!auth.currentUser)return toast('Sign in first','warn');try{const u=auth.currentUser;if(!firebase.auth.TotpMultiFactorGenerator||!u.multiFactor)throw new Error('Enable Identity Platform for TOTP, or use Google + Google 2-Step.');const ses=await u.multiFactor.getSession();const sec=await firebase.auth.TotpMultiFactorGenerator.generateSecret(ses);const uri=sec.generateQrCodeUrl(ME.email,'OpenYap Command Center');openModal(`<div style="font-size:16px;font-weight:650;margin-bottom:6px">Enroll 2FA</div><div style="text-align:center;margin:12px 0"><img style="width:170px;height:170px;background:#fff;border-radius:10px;padding:8px" src="https://api.qrserver.com/v1/create-qr-code/?size=170x170&data=${encodeURIComponent(uri)}"></div><input class="fld" id="ec" inputmode="numeric" maxlength="6" placeholder="000000" style="width:100%;text-align:center;letter-spacing:.3em;font-size:20px"><div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary grad" onclick="finishEnroll()">Enroll</button></div>`);window.__sec=sec;}catch(e){toast(e.message,'err');} }
 async function finishEnroll(){ try{const a=firebase.auth.TotpMultiFactorGenerator.assertionForEnrollment(window.__sec,document.getElementById('ec').value);await auth.currentUser.multiFactor.enroll(a,'Authenticator');closeModal();toast('2FA enrolled','ok');}catch(e){toast(e.message,'err');} }
 window.enroll2FA=enroll2FA; window.finishEnroll=finishEnroll;
@@ -2042,8 +2065,7 @@ function renderCopilot(){ const host=document.getElementById('copilot'); if(!hos
 function toggleChat(){ const open=!STATE.chatOpen; setS({chatOpen:open,roleMenuOpen:false}); if(open&&STATE.railCollapsed)STATE.railCollapsed=false; renderRail(); }
 function chipAsk(t){ STATE.chatInput=t; sendChat(); }
 window.toggleChat=toggleChat; window.chipAsk=chipAsk;
-let _mmKey=null;
-async function getMMKey(){ if(_mmKey)return _mmKey; _mmKey=await rootGet('config/minimax_key').catch(()=>null); if(!_mmKey)_mmKey=localStorage.getItem('cup_alfred_key'); return _mmKey; }
+// getMMKey removed — the MiniMax key is no longer client-readable; oy.copilot() calls the mmProxy Cloud Function, which holds the key server-side.
 function buildContext(){ const pours=Object.values(_poursCache),pins=Object.values(DATA.pins),inst=pins.filter(p=>p.installed).length;
   let c='## Site state (live)\n';
   c+=`Embeds: ${pins.length} pinned, ${inst} installed (${pins.length?Math.round(inst/pins.length*100):0}%).\n`;
@@ -2059,17 +2081,11 @@ function buildContext(){ const pours=Object.values(_poursCache),pins=Object.valu
 const SYS_PROMPT="You are OpenYap, the site copilot for a concrete/foundations crew on the LA Convention Center expansion. You have the live project state below. Be brief, direct, and practical like a sharp field engineer. Use the real numbers from the context. If asked something not in the data, say so plainly.";
 async function sendChat(){ const t=(STATE.chatInput||'').trim(); if(!t||STATE.chatBusy)return;
   STATE.chatMsgs.push({role:'user',text:t}); STATE.chatInput=''; STATE.chatBusy=true; renderCopilot();
-  const key=await getMMKey();
-  if(!key){ STATE.chatMsgs.push({role:'assistant',text:"I can't reach my brain — no MiniMax key found at config/minimax_key. An Admin can set it (it's shared with the other OpenYap apps)."}); STATE.chatBusy=false; renderCopilot(); return; }
   try{
     const hist=STATE.chatMsgs.filter(m=>m.role!=='system').slice(-10).map(m=>({role:m.role,content:m.text}));
-    const res=await fetch(MM_URL,{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+key},
-      body:JSON.stringify({model:MM_MODEL,max_tokens:700,system:SYS_PROMPT+'\n\n'+buildContext(),messages:hist})});
-    const data=await res.json(); let reply='';
-    if(data&&data.content&&data.content.length) reply=data.content.map(c=>c.text||'').join('').trim();
-    if(!reply&&data&&data.error) reply='Error: '+(data.error.message||JSON.stringify(data.error));
+    const reply=await oy.copilot(hist,{system:SYS_PROMPT+'\n\n'+buildContext(),max_tokens:700});   // MiniMax key stays server-side in mmProxy
     STATE.chatMsgs.push({role:'assistant',text:reply||"(no reply)"});
-  }catch(e){ STATE.chatMsgs.push({role:'assistant',text:'Network error: '+(e.message||e)}); }
+  }catch(e){ STATE.chatMsgs.push({role:'assistant',text:'Copilot error: '+(e.message||e)}); }
   STATE.chatBusy=false; renderCopilot();
 }
 window.sendChat=sendChat;

@@ -94,7 +94,12 @@
 <div id="toast"></div>
 <div id="modal"><div class="modalcard" id="modalCard"></div></div>
 
+<!-- foundation_geo.js is the legacy digitized plan: footings identified by array
+     index, positions in pixels of a scanned sheet. It stays loaded as a fallback
+     so the map still draws if /model/ is unreachable, but openyap-model.js
+     supersedes it — see MODEL SOURCE below. -->
 <script src="foundation_geo.js"></script>
+<script src="/vendor/openyap-model.js"></script>
 <script>
 /* ============================================================================
    OpenYap Command Center — app logic. Design from the Claude Design handoff;
@@ -218,6 +223,9 @@ try{ const pref=localStorage.getItem('cc_rail_collapsed'); STATE.railCollapsed =
 
 /* ---- LIVE DATA ------------------------------------------------------------ */
 const DATA={ footEdits:{},footingPours:{},footStatus:{},cupPours:{},poursUser:{},etZones:{},pins:{},grid:null,
+  // model-derived (site/, keyed by IFC globalId) + the legacy copies kept for fallback
+  elementPour:{},elementStatus:{},embedStatus:{},sitePours:{},pourMembers:{},offModel:{embeds:{},elements:{}},
+  legacyFootingPours:{},legacyFootStatus:{},
   rfi:{},markups:{},inspections:{},calib:{dx:0,dy:0,sx:1,sy:1},mapGrid:null,feed:{},
   tools:{},att:{foremen:{},members:{},areas:{},dates:[],date:'',records:{},loaded:false}, users:{}, pending:{}, schedule:null,
   superSched:{projects:{},meta:{},companies:{},holidays:{}} };
@@ -235,8 +243,12 @@ function boot(){
     const m=oy.me(); ME.uid=m.uid; ME.email=m.email; ME.name=m.name; ME.role=m.role;  // role = signed custom claim
     STATE.viewRole=realRoleKey();
     EDIT_LOCKED=false;                 // writes are gated by the role claim + RTDB rules now, not a client PIN
-    startLegacySync(); loadDriveRFIs(); startCCSync();
-    loginTransition(()=>{ STATE.screen='app'; render(); });
+    startLegacySync(); loadDriveRFIs(); startCCSync(); startSiteSync();
+    /* Load the site model before the first paint. It is a static ~500 KB fetch,
+       so it resolves well inside the login transition; on failure the map falls
+       back to the digitized plan rather than blocking sign-in. */
+    loadSiteModel().then(ok=>{ if(ok){ M.base=null; projectSiteStatus(); buildModelPins(); } })
+      .finally(()=>loginTransition(()=>{ STATE.screen='app'; render(); }));
   });
 }
 /* Cinematic hand-off from login → app: glow burst + zoom-blur the card out, then zoom the app in. */
@@ -247,11 +259,52 @@ function loginTransition(then){
   wrap.style.animation='oyZoomBlur .55s cubic-bezier(.55,0,.35,1) forwards';
   setTimeout(()=>{ fx.remove(); then(); const c=$root().firstElementChild; if(c) c.style.animation='oyZoomIn .55s cubic-bezier(.2,.7,.25,1)'; },520); }
 
-let _legacy=false, _cc=false;
+let _legacy=false, _cc=false, _site=false;
+
+/* ── site/ — status keyed by IFC globalId ────────────────────────────────────
+   The model-derived twin of the legacy namespaces above. Where `footings` keys
+   status by 'fnd'+arrayIndex and `footingPours` by the same index, these key it
+   by the element's IFC globalId, so a status refers to a specific member rather
+   than a row number. Populated by tools/migrate_status.mjs.
+
+   Both sets are read during the transition: the legacy apps still write to the
+   old namespaces, and this one is not authoritative until cutover. `siteStatusOf`
+   and `sitePourOf` below prefer site/ and fall back, so nothing goes dark. */
+function startSiteSync(){ if(_site)return; _site=true;
+  rootListen('site/elementPour',  v=>{ DATA.elementPour=v||{};   projectSiteStatus(); if(onMap()){renderDock();repaint();} softUpdate(); });
+  rootListen('site/elementStatus',v=>{ DATA.elementStatus=v||{}; projectSiteStatus(); if(onMap())repaint(); softUpdate(); });
+  rootListen('site/embedStatus',  v=>{ DATA.embedStatus=v||{};   buildModelPins(); buildPinSnap(); if(onMap())repaint(); softUpdate(); });
+  rootListen('site/pours',        v=>{ DATA.sitePours=v||{};     refreshPours(); });
+  rootListen('site/pourMembers',  v=>{ DATA.pourMembers=v||{};   if(onMap())repaint(); });
+  rootListen('site/offModel',     v=>{ DATA.offModel=v||{embeds:{},elements:{}}; softUpdate(); });
+}
+
+/* Project globalId-keyed status into the shapes the renderers already read.
+   Under the model `f.no` IS the globalId, and `DATA.footingPours[f.no]` /
+   `DATA.footStatus['fnd'+f.no]` are the two lookups used throughout the ~12,000
+   lines of map, dock and dashboard code. Writing site/ data into those same
+   shapes means none of that has to change, and the legacy path stays intact when
+   the model is not the source.
+
+   This is a projection, not a merge: legacy keys are array indices and model keys
+   are globalIds, so they cannot collide, but blending them would double-count.
+   Under the model, site/ wins outright. */
+function projectSiteStatus(){
+  if(!useModel()) return;
+  const ep=DATA.elementPour||{}, es=DATA.elementStatus||{};
+  const fp={}, fs={};
+  for(const gid in ep) fp[gid]=ep[gid];
+  for(const gid in es){ const pct=es[gid]&&es[gid].pct; if(pct) fs['fnd'+gid]=pct; }
+  DATA.footingPours=fp; DATA.footStatus=fs;
+}
 function startLegacySync(){ if(_legacy)return; _legacy=true;
   rootListen('cup-foundation/footingEdits',v=>{ DATA.footEdits=v||{}; if(M.base) buildFootings(); });
-  rootListen('cup-foundation/footingPours',v=>{ DATA.footingPours=v||{}; if(onMap()){renderDock();repaint();} softUpdate(); });
-  rootListen('footings',v=>{ DATA.footStatus=v||{}; if(onMap())repaint(); softUpdate(); });   // per-footing DONE status (shared with CUP dashboard, keyed 'fnd'+no)
+  /* Kept live so the map still works without the model, and so the old apps'
+     writes remain visible during the transition — but they must not clobber the
+     globalId-keyed projection when the model IS the source. Legacy keys are array
+     indices, model keys are globalIds; mixing them would double-count. */
+  rootListen('cup-foundation/footingPours',v=>{ DATA.legacyFootingPours=v||{}; if(!useModel()) DATA.footingPours=v||{}; if(onMap()){renderDock();repaint();} softUpdate(); });
+  rootListen('footings',v=>{ DATA.legacyFootStatus=v||{}; if(!useModel()) DATA.footStatus=v||{}; if(onMap())repaint(); softUpdate(); });   // per-footing DONE status (shared with CUP dashboard, keyed 'fnd'+no)
   rootListen('cup-foundation/pours',v=>{ DATA.cupPours=v||{}; refreshPours(); });
   rootListen('pours-user',v=>{ DATA.poursUser=v||{}; refreshPours(); cupReact(); });
   rootListen('pour-overrides',v=>{ DATA.pourOverrides=v||{}; cupReact(); });
@@ -264,7 +317,10 @@ function startLegacySync(){ if(_legacy)return; _legacy=true;
   rootListen('embed-checks',v=>{ DATA.embedChecks=v||{}; cupReact(); });
   rootListen('embed-tracker/zones',v=>{ DATA.etZones=v||{}; refreshPours(); });
   rootListen('embed-tracker/embeds',v=>{ DATA.embedTypes=v||{}; if(STATE.activeTab==='tools'&&(STATE.invKind||'tools')==='embed')renderBody(); });
-  rootListen('embed-tracker/pins',v=>{ DATA.pins=v||{}; buildPinSnap(); if(STATE.activeTab==='tools'&&(STATE.invKind||'tools')==='embed')renderBody(); if(onMap()){renderLayerPanel();repaint();} softUpdate(); });
+  /* Legacy pins are 0..1 fractions of the synthetic blueprint with no host and no
+     stable id. Under the model, DATA.pins is rebuilt from site-embeds + site/embedStatus
+     instead — see buildModelPins(). Kept live for the no-model fallback. */
+  rootListen('embed-tracker/pins',v=>{ DATA.legacyPins=v||{}; if(!useModel()){ DATA.pins=v||{}; buildPinSnap(); } if(STATE.activeTab==='tools'&&(STATE.invKind||'tools')==='embed')renderBody(); if(onMap()){renderLayerPanel();repaint();} softUpdate(); });
   rootListen('embed-tracker/grid',v=>{ DATA.grid=v; applyGrid(); });
   rootListen('tool-tracker/assets',v=>{ DATA.tools=v||{}; if(STATE.activeTab==='tools')renderBody(); softUpdate(); });
   rootListen('look-ahead-schedule/projects',v=>{ DATA.superSched.projects=v||{}; if(STATE.activeTab==='schedule')renderBody(); });
@@ -677,7 +733,33 @@ function dashboardHTML(){
    the REAL digitized grid (geo.vlines/geo.hlines) live in ONE plan-local pixel space = page px − origin.
    A single isotropic `scale` maps world→screen (no stretch). Footings render at their RAW digitized
    positions (geo.precise=true) so they register against the real gridlines automatically — same as CUP. */
-const GEO=window.FOUNDATION_GEO||{fb:{x0:468,x1:2784,y0:299,y1:2300},vlines:[],hlines:[]};
+/* ── MODEL SOURCE ────────────────────────────────────────────────────────────
+   `GEO` used to be the digitized plan sheet: a footing was an index into an array
+   of [mark, xPixel, yPixel, thickness] tuples, its size looked up from a
+   hand-maintained type library, and its identity was its row number. Nothing in
+   it could be pointed at a real object.
+
+   It is now projected from the IFC-derived site model (/model/, published by
+   tools/build_site_index.mjs) into the same world-pixel space the canvas engine
+   already uses — same units, real geometry — so the engine works unchanged while
+   what it draws becomes true. `geo.meta[i]` carries what the tuple cannot: the IFC
+   globalId, true dimensions from the solid, real volume, grid reference and level.
+
+   `useModel()` flips only after om.load() resolves, so a slow or missing /model/
+   degrades to the legacy plan rather than an empty map. */
+let GEO=window.FOUNDATION_GEO||{fb:{x0:468,x1:2784,y0:299,y1:2300},vlines:[],hlines:[]};
+let MODEL_OK=false;
+function useModel(){ return MODEL_OK && window.om && om.loaded(); }
+function loadSiteModel(){
+  if(!window.om) return Promise.resolve(false);
+  return om.load().then(()=>{
+    GEO=om.asFoundationGeo(); MODEL_OK=true;
+    const m=om.manifest();
+    console.log(`[command-center] site model rev ${m.rev}: ${m.counts.elements} elements, `
+      +`${m.counts.embeds} embeds, ${m.counts.cy} CY — ${m.source}`);
+    return true;
+  }).catch(e=>{ console.warn('[command-center] site model unavailable, using digitized plan:',e.message); return false; });
+}
 const GPAD=80;
 /* EmbedYap pins are normalized [0,1] over a different raster + a naive uniform A→Z/33→8 grid. Overlay
    them on the real map by mapping that grid's extent onto the real outer gridlines (cols A↔Z, rows
@@ -732,14 +814,38 @@ const M={ layers:{footings:true,embeds:true,pours:true,rfi:true,markups:true,gri
 function sideFt(t){ t=String(t).toUpperCase(); const F={F6:5,F6A:5,F7:5.5,F7A:6,F8:6.5,F8A:7,F9:7.5,F10:8,F10A:8.5,F11:9,F12:9.5,F12B:10,F12C:10,F14:11,F201:6,F202:6};
   if(F[t]!=null)return F[t]; if(t.indexOf('MPC')===0){const n=parseInt(t.replace(/\D/g,''))||6;return n>=18?26:(n>=8?22:(n>=6?20:18));}
   if(t[0]==='F')return 6.5; if(t.indexOf('PC')===0){const n=parseInt(t.slice(2))||2;const m={1:8,2:10,3:10.5,4:11,6:12,8:14,9:16,10:12,15:16,45:12};return m[n]||10;} if(t.indexOf('GB')===0)return 3; return 7; }
-function recompFoot(f){ const w=Math.max(.5,+f.wFt||1),l=Math.max(.5,+f.lFt||1),t=Math.max(.5,+f.thk||1); f.w=Math.max(9,w*2.43);f.h=Math.max(9,l*2.43);f.cyv=+(((w*l*(t/12))/27).toFixed(2)); }
+/* w/h are draw sizes in world pixels; cyv is the quantity the takeoff totals.
+   When the member came from the model, cyv is its REAL volume — computed from the
+   solid, with voids subtracted and non-rectangular outlines respected. The w*l*t
+   box formula below cannot see either, and on this model it overstates the total
+   by 3.7x (55,008 CY against 14,878) because it treats every bounding box as full
+   concrete. So a modelled volume always wins; the formula is the fallback for
+   hand-added footings and the legacy digitized plan. */
+function recompFoot(f){ const w=Math.max(.5,+f.wFt||1),l=Math.max(.5,+f.lFt||1),t=Math.max(.5,+f.thk||1); f.w=Math.max(9,w*2.43);f.h=Math.max(9,l*2.43);
+  f.cyv = (f.modelCy!=null) ? f.modelCy : +(((w*l*(t/12))/27).toFixed(2)); }
 function median(a){ if(!a||!a.length)return 0; const s=[...a].sort((x,y)=>x-y); return s[Math.floor(s.length/2)]; }
 function clusterLines(v,g){ v=[...v].sort((a,b)=>a-b); if(!v.length)return[]; const o=[];let s=v[0],c=1; for(let i=1;i<v.length;i++){if(v[i]-v[i-1]>g){o.push({c:s/c});s=0;c=0;}s+=v[i];c++;} o.push({c:s/c}); return o; }
 function phaseOf(c,p){ if(!c.length)return 0; return median(c.map(x=>((x%p)+p)%p)); }
 function buildGeo(){ const geo=GEO; if(!geo||!geo.foot)return; const ox=geo.fb.x0-GPAD, oy=geo.fb.y0-GPAD;
   M.ox=ox; M.oy=oy; M.planW=(geo.fb.x1-geo.fb.x0)+GPAD*2; M.planH=(geo.fb.y1-geo.fb.y0)+GPAD*2;
   // footings at RAW digitized positions (geo.precise) — no lattice-snap / de-collision, exactly like CUP
-  let foot=geo.foot.map((r,i)=>{const t=r[0],cx=r[1]-ox,cy=r[2]-oy,thk=r[3]||30,s=sideFt(t);const f={no:i+1,type:t,thk,cx,cy,wFt:s,lFt:s,tag:'#'+(i+1),isBeam:/^GB/i.test(t)};recompFoot(f);return f;});
+  /* When the model is the source, geo.meta[i] carries the IFC globalId and the
+     member's true width/length/volume from the solid. Prefer those over sideFt(),
+     which is a heuristic guess from the mark, and over recompFoot's w*l*t/27,
+     which cannot see voids or non-rectangular outlines. `no` becomes the globalId:
+     tracking identity moves from "row number in a digitized array" to "this
+     specific member in the model". */
+  const META=geo.meta||null;
+  let foot=geo.foot.map((r,i)=>{const t=r[0],cx=r[1]-ox,cy=r[2]-oy,thk=r[3]||30,s=sideFt(t);
+    const m=META&&META[i];
+    const f={no:(m&&m.id)||i+1,type:t,thk,cx,cy,
+      wFt:(m&&m.wFt)||s, lFt:(m&&m.lFt)||s,
+      tag:m?(m.grid||m.mark):'#'+(i+1),
+      isBeam:/^GB/i.test(t)};
+    if(m){ f.id=m.id; f.grid=m.grid; f.level=m.level; f.layer=m.layer; f.scheduleRef=m.scheduleRef;
+           f.modelCy=m.cy; }   // real modelled volume; recompFoot prefers it over the box formula
+    recompFoot(f);
+    return f;});
   // grade-beam spans: nearest non-beam neighbor left/right/up/down (CUP heuristic), shorter axis wins
   const colPitch=73,rowPitch=72,mr=colPitch*3.4,tx=colPitch*.5,ty=rowPitch*.5;
   foot.forEach(g=>{if(!g.isBeam)return;let L,R,U,D;for(const f of foot){if(f===g||f.isBeam)continue;const dx=f.cx-g.cx,dy=f.cy-g.cy;if(Math.abs(dy)<ty&&Math.abs(dx)<mr){if(dx<0){if(!L||f.cx>L.cx)L=f;}else if(dx>0){if(!R||f.cx<R.cx)R=f;}}if(Math.abs(dx)<tx&&Math.abs(dy)<mr){if(dy<0){if(!U||f.cy>U.cy)U=f;}else if(dy>0){if(!D||f.cy<D.cy)D=f;}}}const hS=(L&&R)?R.cx-L.cx:(L?g.cx-L.cx:(R?R.cx-g.cx:1e9)),vS=(U&&D)?D.cy-U.cy:(U?g.cy-U.cy:(D?D.cy-g.cy:1e9));let x1,y1,x2,y2,hz;if(hS<=vS){hz=true;y1=y2=g.cy;x1=L?L.cx:g.cx-colPitch*.55;x2=R?R.cx:g.cx+colPitch*.55;}else{hz=false;x1=x2=g.cx;y1=U?U.cy:g.cy-rowPitch*.55;y2=D?D.cy:g.cy+rowPitch*.55;}g.beam={x1,y1,x2,y2,horizontal:hz};});
@@ -749,7 +855,10 @@ function buildGeo(){ const geo=GEO; if(!geo||!geo.foot)return; const ox=geo.fb.x
   const Ax=vx('A'),Zx=vx('Z'),Y0=hy('W33'),Y1=hy('W8');
   M.emb=(Ax!=null&&Zx!=null&&Y0!=null&&Y1!=null)?{nx0:EMB_PLAN.x0,nx1:EMB_PLAN.x1,ny0:EMB_PLAN.y0,ny1:EMB_PLAN.y1,wx0:Ax,wx1:Zx,wy0:Y0,wy1:Y1}:null;
   applyGrid();
-  M.base=foot.map(f=>({no:f.no,type:f.type,tag:f.tag,cx:f.cx,cy:f.cy,thk:f.thk,wFt:f.wFt,lFt:f.lFt,isBeam:f.isBeam,beam:f.beam})); buildFootings();
+  // Model identity must survive into M.base — this is an explicit field list, so
+  // anything omitted here is silently lost by the time the map draws.
+  M.base=foot.map(f=>({no:f.no,type:f.type,tag:f.tag,cx:f.cx,cy:f.cy,thk:f.thk,wFt:f.wFt,lFt:f.lFt,isBeam:f.isBeam,beam:f.beam,
+    id:f.id,grid:f.grid,level:f.level,layer:f.layer,scheduleRef:f.scheduleRef,modelCy:f.modelCy})); buildFootings();
 }
 function buildFootings(){ if(!M.base)return; const E=DATA.footEdits||{};
   const arr=M.base.map(b=>{const f=Object.assign({},b);const e=E[b.no];if(e){if(e.type!=null)f.type=e.type;if(e.wFt!=null)f.wFt=+e.wFt;if(e.lFt!=null)f.lFt=+e.lFt;if(e.thk!=null)f.thk=+e.thk;if(e.cx!=null)f.cx=+e.cx;if(e.cy!=null)f.cy=+e.cy;f.del=!!e.deleted;
@@ -760,21 +869,57 @@ function buildFootings(){ if(!M.base)return; const E=DATA.footEdits||{};
 /* Snap embeds onto their nearest footing for the main map only (EmbedYap data untouched).
    Anchor bolts live in footings, so we pull each pin to the closest footing and fan
    multiple pins out within that footing's box so they stay distinguishable. */
+/* Embeds from the model: keyed by IFC globalId, positioned in the SAME world-pixel
+   space as the footings, and already knowing which member they are cast into.
+
+   That last part is the point. The legacy path had no host relationship at all —
+   `buildPinSnap` below invents one by pulling each pin to whatever footing happens
+   to be within 180 world-pixels. The model resolves it by actual containment plus
+   an elevation band, at build time.
+
+   It is also what retires the "Align footings <-> pins" calibration sliders:
+   footings and embeds no longer come from two unrelated rasters that have to be
+   nudged into agreement, they come from one model. */
+function buildModelPins(){
+  if(!useModel()) return;
+  const out={}, st=DATA.embedStatus||{};
+  for(const e of om.embedsWorld()){
+    const s=st[e.id]||{};
+    out[e.id]={ _world:true, _model:true, x:e.x, y:e.y, host:e.host,
+      embedId:e.joinKey||e.mark, mark:e.mark, level:e.level, el:e.el,
+      installed:!!s.installed, installedAt:s.installedAt||null, installedBy:s.installedBy||null,
+      delivery:s.delivery||'none', deliveredAt:s.deliveredAt||null, deliveredBy:s.deliveredBy||null,
+      stubDelivery:s.stubDelivery||null, stubColumn:s.stubColumn||false, stubType:s.stubType||null,
+      knifePlate:!!s.knifePlate, sequence:s.sequence||null, area:s.area||null, phase:s.phase||null,
+      rfi:s.rfi||null, matchTier:s.matchTier||null };
+  }
+  DATA.pins=out;
+}
+
 let _pinSnap={}, _footEmb={};
 function buildPinSnap(){ _pinSnap={}; _footEmb={};
   if(!M.snapEmbeds||!M.base||!DATA.pins) return;
   const fts=(M.footings||[]).filter(f=>!f.del&&!f.isBeam).map(f=>({f,wx:f.cx,wy:f.cy,hw:Math.max(7,f.w/2),hh:Math.max(7,f.h/2)}));
   if(!fts.length) return;
-  const TH=180*180; const groups=new Map();   // pull each pin to the nearest footing within ~180 world-px
-  for(const [id,p] of Object.entries(DATA.pins)){ if(typeof p.x!=='number')continue; const w=embWorld(p.x,p.y); let bi=-1,bd=Infinity;
-    for(let i=0;i<fts.length;i++){ const dx=fts[i].wx-w.x, dy=fts[i].wy-w.y, d=dx*dx+dy*dy; if(d<bd){bd=d;bi=i;} }
-    if(bi<0||bd>TH)continue; if(!groups.has(bi))groups.set(bi,[]); groups.get(bi).push(id); }
+  const byNo=new Map(fts.map((t,i)=>[t.f.no,i]));
+  const groups=new Map();
+  const TH=180*180;
+  for(const [id,p] of Object.entries(DATA.pins)){ if(typeof p.x!=='number')continue;
+    let bi=-1;
+    if(p._model && p.host!=null && byNo.has(p.host)){
+      bi=byNo.get(p.host);                 // real containment, resolved at build time
+    } else {
+      const w=p._world?{x:p.x,y:p.y}:embWorld(p.x,p.y); let bd=Infinity;
+      for(let i=0;i<fts.length;i++){ const dx=fts[i].wx-w.x, dy=fts[i].wy-w.y, d=dx*dx+dy*dy; if(d<bd){bd=d;bi=i;} }
+      if(bi<0||bd>TH)continue;             // legacy fallback: nearest within ~180 world-px
+    }
+    if(bi<0)continue; if(!groups.has(bi))groups.set(bi,[]); groups.get(bi).push(id); }
   for(const [fi,ids] of groups){ const f=fts[fi], k=ids.length, cols=Math.ceil(Math.sqrt(k)), rows=Math.ceil(k/cols);
     _footEmb[f.f.no]=ids.slice();
     ids.forEach((id,i)=>{ const cx=i%cols, cy=Math.floor(i/cols);
       const fx=cols>1?(cx/(cols-1)-0.5):0, fy=rows>1?(cy/(rows-1)-0.5):0;
       _pinSnap[id]={x:f.wx+fx*f.hw*1.3, y:f.wy+fy*f.hh*1.3}; }); } }
-function pinPos(id,p){ const s=_pinSnap[id]; return s||embWorld(p.x,p.y); }
+function pinPos(id,p){ const s=_pinSnap[id]; if(s)return s; return p._world?{x:p.x,y:p.y}:embWorld(p.x,p.y); }
 function openEmbedFromFooting(id){ const e=DATA.pins[id]; if(e)openDetail({kind:'pin',id,data:e}); }
 window.openEmbedFromFooting=openEmbedFromFooting;
 async function syncMap(){ const ic=document.getElementById('syncMapIcon'); if(ic)ic.style.animation='spin .8s linear infinite';
@@ -1316,11 +1461,12 @@ function openDetail(hit){
   let body='';
   if(hit.kind==='foot'){ const f=hit.data,p=pourOf(f),col=footColor(f);
     body=`<div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><span style="width:9px;height:9px;border-radius:2px;background:${col}"></span><span class="mono" style="font-size:13px;font-weight:700">FTG ${f.tag||('#'+f.no)}</span></div>
-      <div style="display:grid;grid-template-columns:auto 1fr;gap:5px 14px;font-size:11.5px"><span style="color:#7A8290">Type</span><span>${esc(f.type)}</span><span style="color:#7A8290">Size</span><span>${f.wFt}′×${f.lFt}′ · ${f.thk}″</span><span style="color:#7A8290">Volume</span><span class="mono">${f.cyv} CY</span><span style="color:#7A8290">Pour</span><span>${esc(p?p.name:'Unassigned')}</span></div>
+      <div style="display:grid;grid-template-columns:auto 1fr;gap:5px 14px;font-size:11.5px"><span style="color:#7A8290">Type</span><span>${esc(f.type)}</span><span style="color:#7A8290">Size</span><span>${(+f.wFt).toFixed(1)}′×${(+f.lFt).toFixed(1)}′ · ${f.thk}″</span><span style="color:#7A8290">Volume</span><span class="mono">${f.cyv} CY${f.id?' <span style="color:#7A8290;font-size:10px">modelled</span>':''}</span>${f.grid?`<span style="color:#7A8290">Grid</span><span class="mono">${esc(f.grid)}</span>`:''}${f.level?`<span style="color:#7A8290">Level</span><span>EL ${esc(String(f.level))}</span>`:''}<span style="color:#7A8290">Pour</span><span>${esc(p?p.name:'Unassigned')}</span></div>
       ${(()=>{ const ids=_footEmb[f.no]||[]; if(!ids.length)return ''; const pills=ids.map(id=>{const e=DATA.pins[id]; if(!e)return ''; const st=pinState(e); const c=(e.stubColumn&&!e.installed)?'#FF9650':PIN_COL[st]; return `<span onclick="openEmbedFromFooting('${esc(id)}')" title="${e.installed?'Installed':'To install'}${e.knifePlate?' · knife plate':''}" style="cursor:pointer;font-size:9px;font-weight:600;padding:2px 7px;border-radius:5px;background:${hexA(c,.16)};color:${c};border:1px solid ${hexA(c,.3)}">${esc(e.embedId||id)}${e.installed?' ✓':''}</span>`;}).join(''); return `<div style="margin-top:12px;border-top:1px solid rgba(255,255,255,.08);padding-top:10px"><div class="mono" style="font-size:10px;color:#7A8290;letter-spacing:.5px;margin-bottom:7px">EMBEDS · ${ids.length}</div><div style="display:flex;flex-wrap:wrap;gap:5px">${pills}</div></div>`; })()}
       ${(()=>{ const ids=_footRFI[f.no]||[]; if(!ids.length)return ''; const pills=ids.map(id=>{const r=DATA.rfi[id]; if(!r)return ''; return `<span onclick="focusRfi('${esc(id)}')" title="${esc(r.title||'')}" style="cursor:pointer;font-size:9px;font-weight:600;padding:2px 7px;border-radius:5px;background:${hexA(RFI_CYAN,.16)};color:${RFI_CYAN};border:1px solid ${hexA(RFI_CYAN,.35)}">${esc(r.number||'RFI')}</span>`;}).join(''); return `<div style="margin-top:12px;border-top:1px solid rgba(255,255,255,.08);padding-top:10px"><div class="mono" style="font-size:10px;color:${RFI_CYAN};letter-spacing:.5px;margin-bottom:7px">RFIs · ${ids.length}</div><div style="display:flex;flex-wrap:wrap;gap:5px">${pills}</div></div>`; })()}
       ${inspBlock('foot_'+f.no)}
-      <a class="btn" style="width:100%;margin-top:12px" href="${APP_URLS.cup}" target="_blank"><span class="ms" style="font-size:15px">open_in_new</span> Edit foundations in CUP</a>`;
+      ${f.id?`<a class="btn" style="width:100%;margin-top:12px" href="${om.viewerUrl(f.id)}" target="_blank"><span class="ms" style="font-size:15px">view_in_ar</span> View in 3D model</a>`:''}
+      <a class="btn" style="width:100%;margin-top:8px" href="${APP_URLS.cup}" target="_blank"><span class="ms" style="font-size:15px">open_in_new</span> Edit foundations in CUP</a>`;
   } else if(hit.kind==='pour'){ const p=hit.data,c=POURCOL[p.status]||'#566072';
     body=`<div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><span style="width:9px;height:9px;border-radius:2px;background:${c}"></span><span style="font-size:13px;font-weight:700">${esc(p.name)}</span></div>
       <div style="display:grid;grid-template-columns:auto 1fr;gap:5px 14px;font-size:11.5px"><span style="color:#7A8290">Status</span><span style="color:${c}">${POURLBL[p.status]||p.status}</span><span style="color:#7A8290">Sequence</span><span>${esc(p.sequence||'—')}</span><span style="color:#7A8290">Volume</span><span class="mono">${p.cy||0} CY</span><span style="color:#7A8290">Date</span><span>${fmtDate(p.date)||'—'}</span></div>

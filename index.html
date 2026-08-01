@@ -306,27 +306,47 @@ function startLegacySync(){ if(_legacy)return; _legacy=true;
   rootListen('cup-foundation/footingPours',v=>{ DATA.legacyFootingPours=v||{}; if(!useModel()) DATA.footingPours=v||{}; if(onMap()){renderDock();repaint();} softUpdate(); });
   rootListen('footings',v=>{ DATA.legacyFootStatus=v||{}; if(!useModel()) DATA.footStatus=v||{}; if(onMap())repaint(); softUpdate(); });   // per-footing DONE status (shared with CUP dashboard, keyed 'fnd'+no)
   rootListen('cup-foundation/pours',v=>{ DATA.cupPours=v||{}; refreshPours(); });
-  rootListen('pours-user',v=>{ DATA.poursUser=v||{}; refreshPours(); cupReact(); });
-  rootListen('pour-overrides',v=>{ DATA.pourOverrides=v||{}; cupReact(); });
-  rootListen('pour-status',v=>{ DATA.pourStatus=v||{}; cupReact(); });
-  rootListen('pours-deleted',v=>{ DATA.poursDeleted=v||{}; cupReact(); });
-  rootListen('checklist',v=>{ DATA.cupChecklist=v||{}; cupReact(); });
-  rootListen('concrete-order',v=>{ DATA.concreteOrder=v||{}; cupReact(); });
-  rootListen('mix-designs',v=>{ DATA.mixDesignsLive=v||{}; cupReact(); });
+  /* site/legacyPours folds five old namespaces into one record per pour: the base row
+     from pours-user, per-field overrides, status, area and as-delivered actuals. The
+     renderers still read DATA.pourStatus / DATA.pourOverrides, so those are derived
+     here rather than rewriting the Pours tab. pours-deleted is applied during the
+     migration, so anything present is live. */
+  rootListen('site/legacyPours',v=>{ const L=v||{};
+    DATA.poursUser=L;
+    DATA.pourStatus={}; DATA.pourOverrides={}; DATA.poursDeleted={};
+    for(const [id,p] of Object.entries(L)){
+      if(p.status) DATA.pourStatus[id]=p.status;
+      DATA.pourOverrides[id]=p;             // the merged record already has overrides applied
+    }
+    refreshPours(); cupReact(); });
+  rootListen('site/pourOps',v=>{ const O=v||{};
+    DATA.cupChecklist={}; DATA.concreteOrder={};
+    for(const [pid,ops] of Object.entries(O)){
+      for(const [k,val] of Object.entries(ops.checklist||{})) DATA.cupChecklist[pid+'__'+k]=val;
+      for(const [k,val] of Object.entries(ops.concreteOrder||{})) DATA.concreteOrder[pid+'__'+k]=val;
+    }
+    cupReact(); });
+  
+  
+  
+  
+  
+  rootListen('site/checklistTemplate',v=>{ DATA.cupChecklistItems=v||[]; cupReact(); });
+  rootListen('site/mixDesigns',v=>{ DATA.mixDesignsLive=v||{}; cupReact(); });
   rootListen('maps',v=>{ DATA.cupMaps=v||{}; cupReact(); });
   rootListen('embed-checks',v=>{ DATA.embedChecks=v||{}; cupReact(); });
   rootListen('embed-tracker/zones',v=>{ DATA.etZones=v||{}; refreshPours(); });
-  rootListen('embed-tracker/embeds',v=>{ DATA.embedTypes=v||{}; if(STATE.activeTab==='tools'&&(STATE.invKind||'tools')==='embed')renderBody(); });
+  rootListen('site/embedTypes',v=>{ DATA.embedTypes=v||{}; if(STATE.activeTab==='tools'&&(STATE.invKind||'tools')==='embed')renderBody(); });
   /* Legacy pins are 0..1 fractions of the synthetic blueprint with no host and no
      stable id. Under the model, DATA.pins is rebuilt from site-embeds + site/embedStatus
      instead — see buildModelPins(). Kept live for the no-model fallback. */
   rootListen('embed-tracker/pins',v=>{ DATA.legacyPins=v||{}; if(!useModel()){ DATA.pins=v||{}; buildPinSnap(); } if(STATE.activeTab==='tools'&&(STATE.invKind||'tools')==='embed')renderBody(); if(onMap()){renderLayerPanel();repaint();} softUpdate(); });
   rootListen('embed-tracker/grid',v=>{ DATA.grid=v; applyGrid(); });
-  rootListen('tool-tracker/assets',v=>{ DATA.tools=v||{}; if(STATE.activeTab==='tools')renderBody(); softUpdate(); });
-  rootListen('look-ahead-schedule/projects',v=>{ DATA.superSched.projects=v||{}; if(STATE.activeTab==='schedule')renderBody(); });
-  rootListen('look-ahead-schedule/meta',v=>{ DATA.superSched.meta=v||{}; if(STATE.activeTab==='schedule')renderBody(); });
-  rootListen('look-ahead-schedule/companies',v=>{ DATA.superSched.companies=v||{}; });
-  rootListen('look-ahead-schedule/holidays',v=>{ DATA.superSched.holidays=v||{}; });
+  rootListen('site/tools',v=>{ DATA.tools=v||{}; if(STATE.activeTab==='tools')renderBody(); softUpdate(); });
+  rootListen('site/schedule/projects',v=>{ DATA.superSched.projects=v||{}; if(STATE.activeTab==='schedule')renderBody(); });
+  rootListen('site/schedule/meta',v=>{ DATA.superSched.meta=v||{}; if(STATE.activeTab==='schedule')renderBody(); });
+  rootListen('site/schedule/companies',v=>{ DATA.superSched.companies=v||{}; });
+  rootListen('site/schedule/holidays',v=>{ DATA.superSched.holidays=v||{}; });
   rootListen('foreman-attendance/foremen',v=>{ DATA.att.foremen=v||{}; if(STATE.activeTab==='attendance')renderBody(); });
   rootListen('foreman-attendance/members',v=>{ DATA.att.members=v||{}; });
   rootListen('foreman-attendance/areas',v=>{ DATA.att.areas=v||{}; });
@@ -1781,9 +1801,11 @@ window.exportInsp=exportInsp;
    POURS — CUP-style calendar + cards (reads the SAME Firebase + sheet as CUP)
    ============================================================================ */
 const CUP_SHEET_ID='1fTL_w-kLz0Jzwni9r3kSuGqSvlsFhNm0RsfRurQH750';
-const CUP_GVIZ=`https://docs.google.com/spreadsheets/d/${CUP_SHEET_ID}/gviz/tq?tqx=out:json&gid=999`;
-const CUP_CHECKLIST_URL=`https://docs.google.com/spreadsheets/d/${CUP_SHEET_ID}/gviz/tq?tqx=out:json&gid=888`;
-const CUP_API_URL='https://script.google.com/macros/s/AKfycbwNOYItk1zZdQbVktGTND9TIloio1Su4FFIuccoX2hG22FpKug9M-3C3h5zgtkNFmks/exec';
+/* CUP_SHEET_ID above is kept as a pointer for anyone tracing where this data came
+   from. The gviz scrapes (gid 999 pour rows, gid 888 checklist) and the Apps Script
+   write-back are gone — pours read from site/legacyPours, which the CUP dashboard
+   already maintains, and the checklist template was snapshotted into
+   site/checklistTemplate. The CUP dashboard still keeps the spreadsheet current. */
 const SEC_COLORS={A:'#3D9E6B',B:'#D4842A',C:'#5BA8D9',D:'#7B6FC7'};
 const CUP_MIX_DESIGNS={'O80D739K1':{code:'O80D739K1',psi:8000,label:'8000 PSI Structural'},'O60C649J1':{code:'O60C649J1',psi:5000,label:'5000 PSI Footings'},'S80S662L2':{code:'S80S662L2',psi:0,label:'Slurry Backfill (8sk)'}};
 const CONCRETE_ORDER_ITEMS=[{key:'mix_confirmed',label:'Mix design confirmed'},{key:'qty_confirmed',label:'Quantity confirmed'},{key:'batch_plant',label:'Batch plant confirmed'},{key:'delivery_time',label:'Delivery time set'},{key:'pump_arranged',label:'Pump arranged'},{key:'order_called_in',label:'Order called in'},{key:'ticket_received',label:'Ticket # received'}];
@@ -1793,15 +1815,23 @@ function cupGvizRows(text){ const m=text.match(/setResponse\(([\s\S]*)\)/); if(!
 function _gs(row,i){ const c=row&&row.c&&row.c[i]; return c&&c.v!=null?String(c.v):''; }
 function _gn(row,i){ const c=row&&row.c&&row.c[i]; if(!c||c.v==null)return 0; if(typeof c.v==='number')return c.v; const n=parseFloat(String(c.v).replace(/,/g,'')); return isNaN(n)?0:n; }
 function _gd(row,i){ const c=row&&row.c&&row.c[i]; if(!c||c.v==null)return ''; const v=String(c.v); if(v.startsWith('Date(')){ const p=v.match(/Date\((\d+),(\d+),(\d+)\)/); if(p&&+p[1]>2000)return (+p[2]+1)+'/'+(+p[3]); } return c.f||''; }
-async function cupFetchSheetPours(){ try{ const r=await fetch(CUP_GVIZ); const rows=cupGvizRows(await r.text()); if(!rows)return; const pours=[]; let mode='ref';
-  for(const row of rows){ if(!row||!row.c)continue; const a=_gs(row,0).trim();
-    if(a==='TOTAL'){mode='scan';continue;} if(a==='ORDER SUMMARY'){mode='order_skip';continue;} if(mode==='order_skip'){mode='order';continue;}
-    if(mode==='order'){ if(a==='GRAND TOTAL')break; if(/^[A-D]-[1-9]/.test(a))pours.push({id:a,section:_gs(row,1).trim()||a[0],date:_gd(row,2),cy8000:_gn(row,3),cy5000:_gn(row,4),slurry:_gn(row,5),total:_gn(row,6),trucks:_gn(row,7),status:_gs(row,8).trim(),label:''}); } }
-  DATA.cupSheetPours=pours; }catch(e){ DATA.cupSheetPours=DATA.cupSheetPours||[]; } }
-async function cupFetchChecklist(){ try{ const r=await fetch(CUP_CHECKLIST_URL); const rows=cupGvizRows(await r.text()); if(!rows)return; const phases={},order=[];
-  for(const row of rows){ if(!row||!row.c)continue; const phase=_gs(row,0).trim(),what=_gs(row,1).trim(); if(!phase||!what||phase==='Phase')continue; if(!phases[phase]){phases[phase]=[];order.push(phase);} phases[phase].push({what,who:_gs(row,2).trim()}); }
-  DATA.cupChecklistItems=order.map(ph=>({phase:ph,phaseKey:ph,items:phases[ph]})); }catch(e){ DATA.cupChecklistItems=DATA.cupChecklistItems||[]; } }
-function cupEnsureData(){ if(DATA.cupSheetPours&&DATA.cupChecklistItems)return; if(_cupLoading)return; _cupLoading=true; Promise.all([cupFetchSheetPours(),cupFetchChecklist()]).then(()=>{ _cupLoading=false; if(STATE.activeTab==='pours')renderBody(); }).catch(()=>{_cupLoading=false;}); }
+/* The Pours tab used to scrape the CUP spreadsheet live (gid 999 for the pour rows,
+   gid 888 for the checklist template) and write back through Apps Script. Both are
+   gone: pour rows come from site/legacyPours — CUP already writes them to Firebase —
+   and the checklist template was snapshotted once into site/checklistTemplate by
+   tools/migrate_status.mjs, since it existed only in the sheet.
+
+   The CUP dashboard still maintains the spreadsheet itself, so nobody working there
+   is stranded; the command center simply no longer depends on it to render. */
+function cupSheetPours(){
+  return Object.entries(DATA.poursUser||{}).map(([id,p])=>({
+    id, section:p.section||String(id)[0], date:p.date||'',
+    cy8000:+p.cy8000||0, cy5000:+p.cy5000||0, slurry:+p.slurry||0,
+    total:+p.total||((+p.cy8000||0)+(+p.cy5000||0)+(+p.slurry||0)),
+    trucks:+p.trucks||0, status:p.status||'', label:p.label||'', type:p.type||'',
+  })).sort((a,b)=>String(a.id).localeCompare(String(b.id),undefined,{numeric:true}));
+}
+function cupEnsureData(){ /* nothing to fetch — everything is live from Firebase */ }
 /* Pours now come from the SAME live source the map uses: cup-foundation/pours (+ WCG zone pours),
    normalized into _poursCache by refreshPours()/normPour(). The legacy sheet + pours-user + pour-overrides
    are no longer read here (the live CUP dashboard moved off the spreadsheet). */
@@ -1839,9 +1869,9 @@ function cupClearRange(){ STATE.pourFrom=null; STATE.pourTo=null; renderBody(); 
 function cupDayRange(y,mo,d){ const v=y+'-'+String(mo+1).padStart(2,'0')+'-'+String(d).padStart(2,'0'); STATE.pourFrom=v; STATE.pourTo=v; renderBody(); }
 window.cupSetRange=cupSetRange; window.cupClearRange=cupClearRange; window.cupDayRange=cupDayRange;
 /* writes — go to the shared root nodes CUP reads, so edits sync across all apps */
-function cupSetField(id,field,val){ if(!can('pourEdit'))return toast('Unlock editing (PIN) to edit pours','warn'); rootSet('pour-overrides/'+id+'/'+field,val).then(()=>cupFeed(id,field+' → '+val)).catch(e=>toast(e.message,'err')); cupSheetPost({action:'updateField',pourId:id,field,value:val}); }
-function cupCycleStatus(id){ if(!can('pourEdit'))return toast('Unlock editing to change status','warn'); const o=['PENDING','ORDERED','COMPLETE']; const next=o[(o.indexOf(cupGetStatus(id))+1)%3]; rootSet('pour-status/'+id,next).then(()=>cupFeed(id,'status → '+next)).catch(e=>toast(e.message,'err')); cupSheetPost({pourId:id,ordered:next!=='PENDING'}); }
-function cupSheetPost(body){ try{ fetch(CUP_API_URL,{method:'POST',mode:'no-cors',body:JSON.stringify(body)}).catch(()=>{}); }catch(e){} }
+function cupSetField(id,field,val){ if(!can('pourEdit'))return toast('Unlock editing (PIN) to edit pours','warn'); rootSet('site/legacyPours/'+id+'/'+field,val).then(()=>cupFeed(id,field+' → '+val)).catch(e=>toast(e.message,'err')); }
+function cupCycleStatus(id){ if(!can('pourEdit'))return toast('Unlock editing to change status','warn'); const o=['PENDING','ORDERED','COMPLETE']; const next=o[(o.indexOf(cupGetStatus(id))+1)%3]; rootSet('site/legacyPours/'+id+'/status',next).then(()=>cupFeed(id,'status → '+next)).catch(e=>toast(e.message,'err')); }
+
 function cupAddPourModal(){ if(!can('pourEdit'))return toast('Unlock editing to add pours','warn');
   openModal(`<div style="width:320px;max-width:90vw"><div style="font-size:15px;font-weight:650;margin-bottom:14px">Add pour</div><div style="display:flex;flex-direction:column;gap:9px"><input class="fld" id="apId" placeholder="Pour ID (e.g. A-5)" style="width:100%" autocomplete="off"><select class="fld" id="apSec" style="width:100%">${['A','B','C','D'].map(s=>`<option value="${s}">Section ${s}</option>`).join('')}</select><input class="fld" id="apDate" type="date" style="width:100%;color-scheme:dark"><div style="display:flex;gap:8px"><input class="fld" id="ap8" type="number" min="0" placeholder="8000 CY" style="flex:1;min-width:0"><input class="fld" id="ap5" type="number" min="0" placeholder="5000 CY" style="flex:1;min-width:0"><input class="fld" id="apSl" type="number" min="0" placeholder="Slurry" style="flex:1;min-width:0"></div><input class="fld" id="apLabel" placeholder="Label (optional)" style="width:100%"></div><div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary grad" onclick="cupSubmitPour()">Add pour</button></div></div>`);
   setTimeout(()=>{ const e=document.getElementById('apId'); if(e)e.focus(); },50); }
@@ -1852,7 +1882,7 @@ function cupSubmitPour(){ if(!can('pourEdit'))return; const id=((document.getEle
   const pour={id,section:(document.getElementById('apSec')||{}).value||id[0],date,cy8000:gv('ap8'),cy5000:gv('ap5'),slurry:gv('apSl'),label:((document.getElementById('apLabel')||{}).value||'').trim(),createdAt:new Date().toISOString(),createdBy:ME.email||ME.name||''};
   rootSet('pours-user/'+id,pour).then(()=>{ rootSet('pours-deleted/'+id,null).catch(()=>{}); cupFeed(id,'added'); toast('Pour '+id+' added','ok'); }).catch(e=>toast(e.message,'err')); closeModal(); }
 window.cupAddPourModal=cupAddPourModal; window.cupSubmitPour=cupSubmitPour;
-function cupToggleCheck(id,idx){ if(!can('pourEdit'))return toast('Unlock editing','warn'); const g=(DATA.cupChecklistItems||[]).find(x=>x.phaseKey==='INSPECTIONS'); if(!g||!g.items[idx])return; const k=cupCheckKey(id,g.items[idx].what); const cur=(DATA.cupChecklist||{})[k]; rootUpdate('checklist',{[k]:cur?null:true}).catch(e=>toast(e.message,'err')); }
+function cupToggleCheck(id,idx){ if(!can('pourEdit'))return toast('Unlock editing','warn'); const g=(DATA.cupChecklistItems||[]).find(x=>x.phaseKey==='INSPECTIONS'); if(!g||!g.items[idx])return; const k=cupCheckKey(id,g.items[idx].what); const cur=(DATA.cupChecklist||{})[k]; rootSet('site/pourOps/'+id+'/checklist/'+encodeURIComponent(g.items[idx].what).replace(/[.#$\[\]\/]/g,'_'), cur?null:true).catch(e=>toast(e.message,'err')); }
 function cupMarkAllInsp(id){ if(!can('pourEdit'))return; const g=(DATA.cupChecklistItems||[]).find(x=>x.phaseKey==='INSPECTIONS'); if(!g)return; const u={}; g.items.forEach(it=>u[cupCheckKey(id,it.what)]=true); rootUpdate('checklist',u).catch(e=>toast(e.message,'err')); }
 function cupToggleConcrete(id,key){ if(!can('pourEdit'))return toast('Unlock editing','warn'); const k=id+'__'+key; const cur=(DATA.concreteOrder||{})[k]; rootUpdate('concrete-order',{[k]:cur?null:true}).catch(e=>toast(e.message,'err')); }
 function cupMarkAllConcrete(id){ if(!can('pourEdit'))return; const u={}; CONCRETE_ORDER_ITEMS.forEach(it=>u[id+'__'+it.key]=true); rootUpdate('concrete-order',u).catch(e=>toast(e.message,'err')); }
@@ -2126,8 +2156,75 @@ const TOOL_STCOL={'On Site':'#22C55E','Transferred':'#F59E0B','Returned':'#56607
 /* ---------- Inventory tab: Tools + Embeds ---------- */
 function inventoryHTML(){ const kind=STATE.invKind||'tools';
   const sw=(k,l,ic)=>`<button class="segbtn ${kind===k?'on':''}" onclick="setInvKind('${k}')" style="display:flex;align-items:center;gap:6px;padding:7px 14px"><span class="ms" style="font-size:16px">${ic}</span>${l}</button>`;
-  const head=`<div style="padding:18px 22px 0"><div class="seg" style="display:inline-flex">${sw('tools','Tools','construction')}${sw('embed','Embeds','push_pin')}</div></div>`;
-  return head + (kind==='embed'?embedInvHTML():toolsHTML());
+  const head=`<div style="padding:18px 22px 0"><div class="seg" style="display:inline-flex">${sw('tools','Tools','construction')}${sw('embed','Embeds','push_pin')}${sw('recon','Reconciliation','rule')}</div></div>`;
+  return head + (kind==='embed'?embedInvHTML():kind==='recon'?reconHTML():toolsHTML());
+}
+
+/* ── Reconciliation ──────────────────────────────────────────────────────────
+   The model is authoritative on WHICH embeds exist and where — it comes from the
+   Revit model the structure is being built from. The takeoff is a separate count
+   someone made by hand. Where they disagree, one of them is wrong, and until now
+   nothing put the two numbers side by side.
+
+   Three buckets, because the action differs:
+     takeoff over model   — ordered more than the model contains, or the model is short
+     model over takeoff   — under-ordered; these will be short on site
+     no inventory record  — in the model, never taken off at all
+   Plus the pins that matched no model embed, which is the same class of problem
+   arriving from the other direction. */
+function reconHTML(){
+  const T=Object.values(DATA.embedTypes||{});
+  if(!T.length) return `<div style="padding:40px 22px;color:#7A8290;font-size:13px">No embed inventory loaded.</div>`;
+  const over=T.filter(t=>t.delta<0&&!t.noInventoryRecord).sort((a,b)=>a.delta-b.delta);
+  const under=T.filter(t=>t.delta>0&&!t.noInventoryRecord).sort((a,b)=>b.delta-a.delta);
+  const missing=T.filter(t=>t.noInventoryRecord);
+  const offPins=Object.values((DATA.offModel&&DATA.offModel.embeds)||{});
+  const takeoff=T.reduce((n,t)=>n+(+t.qty||0),0), modelled=T.reduce((n,t)=>n+(+t.modelledCount||0),0);
+  const agree=T.filter(t=>t.delta===0).length;
+
+  const kpi=(v,l,c)=>`<div style="flex:1;min-width:130px;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.07);border-radius:13px;padding:14px 16px">
+    <div class="mono" style="font-size:22px;font-weight:700;color:${c}">${v}</div>
+    <div style="font-size:11px;color:#7A8290;margin-top:3px">${l}</div></div>`;
+
+  const table=(rows,label,colour,hint)=>rows.length?`
+    <div style="margin-top:18px">
+      <div style="display:flex;align-items:baseline;gap:9px;margin-bottom:8px">
+        <span style="font-size:13px;font-weight:650;color:${colour}">${label}</span>
+        <span class="mono" style="font-size:11px;color:#7A8290">${rows.length} mark${rows.length===1?'':'s'} · ${hint}</span></div>
+      <div style="background:rgba(255,255,255,.02);border:1px solid rgba(255,255,255,.07);border-radius:12px;overflow:hidden">
+        <div style="display:grid;grid-template-columns:1fr 90px 90px 80px;gap:0;padding:9px 14px;border-bottom:1px solid rgba(255,255,255,.07);font-size:10px;color:#5B636F;letter-spacing:.6px" class="mono">
+          <span>MARK</span><span style="text-align:right">TAKEOFF</span><span style="text-align:right">MODELLED</span><span style="text-align:right">DELTA</span></div>
+        ${rows.map(t=>`<div style="display:grid;grid-template-columns:1fr 90px 90px 80px;padding:9px 14px;border-bottom:1px solid rgba(255,255,255,.04);font-size:12.5px;align-items:center">
+          <span class="mono" style="font-weight:600">${esc(t.mark)}</span>
+          <span class="mono" style="text-align:right;color:#9AA3B0">${+t.qty||0}</span>
+          <span class="mono" style="text-align:right;color:#9AA3B0">${+t.modelledCount||0}</span>
+          <span class="mono" style="text-align:right;font-weight:700;color:${colour}">${t.delta>0?'+':''}${t.delta}</span></div>`).join('')}
+      </div></div>`:'';
+
+  return `<div style="padding:18px 22px 30px;animation:oyFade .3s ease">
+    <div style="display:flex;flex-wrap:wrap;gap:11px;margin-bottom:6px">
+      ${kpi(takeoff,'Takeoff pieces','#E6E9EF')}
+      ${kpi(modelled,'Modelled embeds','#5b9dff')}
+      ${kpi(agree+' / '+T.length,'Marks agreeing','#34d399')}
+      ${kpi(over.length+under.length+missing.length,'Marks to resolve','#F59E0B')}
+    </div>
+    <div style="font-size:12px;color:#7A8290;margin:10px 0 2px;max-width:760px">
+      The model is the authority on which embeds exist and where. A disagreement means either the
+      takeoff is wrong or the model is — it is not something the app can settle.
+    </div>
+    ${table(over,'Takeoff over model','#F59E0B','ordered more than the model contains, or the model is short')}
+    ${table(under,'Model over takeoff','#EF4444','under-ordered — these will run short on site')}
+    ${table(missing,'No inventory record','#A855F7','in the model, never taken off')}
+    ${offPins.length?`<div style="margin-top:18px">
+      <div style="display:flex;align-items:baseline;gap:9px;margin-bottom:8px">
+        <span style="font-size:13px;font-weight:650;color:#6B7280">Pins with no model embed</span>
+        <span class="mono" style="font-size:11px;color:#7A8290">${offPins.length} · tracked in the field, absent from the model</span></div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px">${
+        Object.entries(offPins.reduce((a,p)=>((a[p.mark||'—']=(a[p.mark||'—']||0)+1),a),{}))
+          .sort((a,b)=>b[1]-a[1]).slice(0,40)
+          .map(([m,n])=>`<span class="mono" style="font-size:11px;padding:3px 9px;border-radius:7px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);color:#9AA3B0">${esc(m)} <span style="color:#6B7280">x${n}</span></span>`).join('')}</div>
+    </div>`:''}
+  </div>`;
 }
 function setInvKind(k){ STATE.invKind=k; renderBody(); }
 window.setInvKind=setInvKind;

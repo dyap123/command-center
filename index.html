@@ -750,10 +750,37 @@ function dashboardHTML(){
 let GEO=window.FOUNDATION_GEO||{fb:{x0:468,x1:2784,y0:299,y1:2300},vlines:[],hlines:[]};
 let MODEL_OK=false;
 function useModel(){ return MODEL_OK && window.om && om.loaded(); }
+const loadJSON=(k)=>{try{return JSON.parse(localStorage.getItem(k)||'null')}catch(e){return null}};
+const saveJSON=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}};
+/* Re-project the model and rebuild the map. Cheap — asFoundationGeo is a filter+map
+   over an array already in memory, not a refetch. */
+function applyModelFilter(){
+  if(!useModel())return;
+  saveJSON('cc_m_levels',M.mLevels); saveJSON('cc_m_layers',M.mLayers);
+  GEO=om.asFoundationGeo({levels:M.mLevels,layers:M.mLayers});
+  M.base=null; buildGeo(); buildModelPins(); projectSiteStatus();
+  renderLayerPanel(); if(onMap())repaint(); softUpdate();
+}
+function toggleModelLevel(lv){ lv=+lv;
+  const i=M.mLevels.indexOf(lv);
+  if(i>=0){ if(M.mLevels.length===1)return toast('At least one level has to stay on','warn'); M.mLevels.splice(i,1); }
+  else M.mLevels.push(lv);
+  applyModelFilter(); }
+function toggleModelLayer(id){
+  const i=M.mLayers.indexOf(id);
+  if(i>=0)M.mLayers.splice(i,1); else M.mLayers.push(id);
+  applyModelFilter(); }
+window.toggleModelLevel=toggleModelLevel; window.toggleModelLayer=toggleModelLayer;
 function loadSiteModel(){
   if(!window.om) return Promise.resolve(false);
   return om.load().then(()=>{
-    GEO=om.asFoundationGeo(); MODEL_OK=true;
+    if(!M.mLevels) M.mLevels=(loadJSON('cc_m_levels')||om.FOUNDATION_LEVELS).slice();
+    if(!M.mLayers) M.mLayers=(loadJSON('cc_m_layers')||om.POUR_PLAN_LAYERS).slice();
+    GEO=om.asFoundationGeo({levels:M.mLevels,layers:M.mLayers}); MODEL_OK=true;
+    const stray=om.strays();
+    if(stray.length) console.warn(`[command-center] ${stray.length} element(s) excluded from the drawing `
+      +`as off-site (${stray.reduce((a,e)=>a+e.cy,0).toFixed(2)} CY) — likely a modelling error:`,
+      stray.map(e=>`EL${e.level} ${e.mark}`).join(', '));
     const m=om.manifest();
     console.log(`[command-center] site model rev ${m.rev}: ${m.counts.elements} elements, `
       +`${m.counts.embeds} embeds, ${m.counts.cy} CY — ${m.source}`);
@@ -806,7 +833,14 @@ const PIN_COL={installed:'#22C55E',todo:'#EF4444',next:'#F59E0B'};
 const INSP_COL={'':'#6b7691',READY:'#F59E0B',PASS:'#22C55E',FAIL:'#EF4444'};
 const INSP_STAGES=['','READY','PASS','FAIL'], INSP_LABEL={'':'Not started',READY:'Ready for inspection',PASS:'Passed',FAIL:'Failed'};
 
+/* mLevels / mLayers filter the MODEL before it reaches the canvas — a concept the app
+   has never had, because CUP, EmbedYap and this map were all single-level by
+   assumption. Drawing all 1,659 concrete elements on every level at once is what made
+   the plan unreadable: LEVEL 250 is an elevated floor sitting over the foundation, and
+   columns/walls are vertical members that clutter a pour plan. Foundation + pour-plan
+   layers is 890 elements. Persisted, so a super's choice survives a reload. */
 const M={ layers:{footings:true,embeds:true,pours:true,rfi:true,markups:true,grid:true},
+  mLevels:null, mLayers:null,
   view:{tx:0,ty:0,s:1,base:1,init:false}, box:{w:1000,h:700},
   footings:[], byNo:{}, base:null, ox:0, oy:0, planW:0, planH:0, gridCols:[], gridRows:[], emb:null, calib:{dx:0,dy:0,sx:1,sy:1},
   sel:null, hovFoot:null, hovPour:null, selPour:null, tool:'pan', scrollMode:'pan', dockOpen:true, colorMode:'status', seqFilter:'ALL', calibMode:false, snapEmbeds:true, userView:false, drag:null, regionDraw:null, rfiLabel:'number', search:'', searchSets:null };   // rfiLabel: number | name | off — what to print inside each RFI zone
@@ -838,7 +872,10 @@ function buildGeo(){ const geo=GEO; if(!geo||!geo.foot)return; const ox=geo.fb.x
   const META=geo.meta||null;
   let foot=geo.foot.map((r,i)=>{const t=r[0],cx=r[1]-ox,cy=r[2]-oy,thk=r[3]||30,s=sideFt(t);
     const m=META&&META[i];
-    const f={no:(m&&m.id)||i+1,type:t,thk,cx,cy,
+    // `no` is the RTDB-safe encoded key, not the raw globalId: 29% of IFC ids
+    // contain a `$`, which Realtime Database forbids in keys, and `no` is used
+    // directly as one (DATA.footingPours[f.no]). f.id keeps the true globalId.
+    const f={no:(m&&m.key)||i+1,type:t,thk,cx,cy,
       wFt:(m&&m.wFt)||s, lFt:(m&&m.lFt)||s,
       tag:m?(m.grid||m.mark):'#'+(i+1),
       isBeam:/^GB/i.test(t)};
@@ -884,8 +921,8 @@ function buildModelPins(){
   if(!useModel()) return;
   const out={}, st=DATA.embedStatus||{};
   for(const e of om.embedsWorld()){
-    const s=st[e.id]||{};
-    out[e.id]={ _world:true, _model:true, x:e.x, y:e.y, host:e.host,
+    const s=st[e.key]||st[e.id]||{};
+    out[e.key]={ _world:true, _model:true, x:e.x, y:e.y, host:e.hostKey||e.host, globalId:e.id,
       embedId:e.joinKey||e.mark, mark:e.mark, level:e.level, el:e.el,
       installed:!!s.installed, installedAt:s.installedAt||null, installedBy:s.installedBy||null,
       delivery:s.delivery||'none', deliveredAt:s.deliveredAt||null, deliveredBy:s.deliveredBy||null,
@@ -1013,7 +1050,23 @@ function renderMap(b){
 }
 function renderLayerPanel(){ const host=document.getElementById('layerpanel'); if(!host)return;
   const rows=[['footings','#22C55E',M.footings.filter(f=>!f.del).length,'Footings'],['embeds','#3B82F6',Object.keys(DATA.pins).length,'Embeds'],['pours','#A855F7',Object.values(_poursCache).length,'Pours'],['rfi',RFI_CYAN,Object.keys(DATA.rfi).length,'RFIs'],['markups','#F59E0B',Object.keys(DATA.markups).length,'Markups'],['grid','#566072',(M.gridCols||[]).length+'×'+(M.gridRows||[]).length,'Grid']];
-  host.innerHTML=`<div class="mono" style="font-size:10px;color:#5B636F;letter-spacing:1px;margin-bottom:9px">LAYERS</div>`+rows.map(([k,c,n,l])=>{const on=M.layers[k];return `<div onclick="toggleLayer('${k}')" style="display:flex;align-items:center;gap:10px;padding:6px;border-radius:9px;cursor:pointer;background:${on?'rgba(255,255,255,.03)':'transparent'}">
+  // Model filters sit above the display layers: LEVEL picks which storey the plan is
+  // OF, and the class list picks what belongs on a pour drawing. Both only appear when
+  // the model is the source; the legacy digitized plan has neither concept.
+  const mdl = useModel() ? (()=>{
+    const lv=om.levels(), counts={};
+    for(const e of om.elements()) if(e.concrete) counts[e.level]=(counts[e.level]||0)+1;
+    const CLASSES=[['footings','Footings'],['pileCaps','Pile caps'],['gradeBeams','Grade beams'],
+      ['mats','Mats'],['sog','Slab on grade'],['slabs','Slabs'],['ratSlab','Rat slab'],['pitSlab','Pit slab'],
+      ['deck','Deck'],['topping','Topping'],['eqPads','Equip pads'],
+      ['walls','Walls'],['columns','Columns'],['plinths','Plinths'],['curbs','Curbs']];
+    const chip=(on,label,extra,onclick)=>`<span onclick="${onclick}" style="cursor:pointer;font-size:10.5px;font-weight:600;padding:3px 8px;border-radius:7px;margin:0 4px 4px 0;display:inline-block;background:${on?'rgba(91,157,255,.16)':'rgba(255,255,255,.04)'};color:${on?'#8FBEFF':'#6B7280'};border:1px solid ${on?'rgba(91,157,255,.35)':'rgba(255,255,255,.07)'}">${label}${extra||''}</span>`;
+    return `<div class="mono" style="font-size:10px;color:#5B636F;letter-spacing:1px;margin-bottom:7px">LEVEL</div>
+      <div style="margin-bottom:11px">${lv.map(l=>chip(M.mLevels.includes(l),'EL '+l,`<span style="opacity:.6;font-weight:400"> ${counts[l]||0}</span>`,`toggleModelLevel(${l})`)).join('')}</div>
+      <div class="mono" style="font-size:10px;color:#5B636F;letter-spacing:1px;margin-bottom:7px">SHOW ON PLAN</div>
+      <div style="margin-bottom:13px">${CLASSES.filter(([id])=>om.elements().some(e=>e.layer===id)).map(([id,label])=>chip(M.mLayers.includes(id),label,'',`toggleModelLayer('${id}')`)).join('')}</div>`;
+  })() : '';
+  host.innerHTML=mdl+`<div class="mono" style="font-size:10px;color:#5B636F;letter-spacing:1px;margin-bottom:9px">LAYERS</div>`+rows.map(([k,c,n,l])=>{const on=M.layers[k];return `<div onclick="toggleLayer('${k}')" style="display:flex;align-items:center;gap:10px;padding:6px;border-radius:9px;cursor:pointer;background:${on?'rgba(255,255,255,.03)':'transparent'}">
     <span style="width:10px;height:10px;border-radius:3px;background:${c};box-shadow:0 0 8px ${hexA(c,.6)}"></span>
     <span style="flex:1;font-size:12px;font-weight:${on?600:400};color:${on?'#E6E9EF':'#6B7280'}">${l}</span>
     <span class="mono" style="font-size:10px;color:#7A8290">${n}</span><span class="ms" style="font-size:16px;color:${on?'#C7CDD6':'#5B636F'}">${on?'visibility':'visibility_off'}</span></div>`;}).join('')
@@ -1288,10 +1341,20 @@ function drawFootings(ctx){ const isoOn=!!M.selPour, W=M.box.w, H=M.box.h;
     if(f.isBeam&&f.beam){ const p1=S(f.beam.x1,f.beam.y1),p2=S(f.beam.x2,f.beam.y2);
       if(Math.max(p1.x,p2.x)<-30||Math.max(p1.y,p2.y)<-30||Math.min(p1.x,p2.x)>W+30||Math.min(p1.y,p2.y)>H+30)continue;
       ctx.globalAlpha=alpha*(done?0.9:0.6);ctx.strokeStyle=done?'#10b981':'rgba(120,140,170,.5)';ctx.lineWidth=Math.max(1.4,(f.w*0.5)*M.view.s);ctx.lineCap='round';ctx.beginPath();ctx.moveTo(p1.x,p1.y);ctx.lineTo(p2.x,p2.y);ctx.stroke();ctx.globalAlpha=1;continue; }
-    const s=S(f.cx,f.cy),hw=Math.max(2,(f.w/2)*M.view.s),hh=Math.max(2,(f.h/2)*M.view.s);
+    /* True size first, then a floor. The floor used to be 2px of HALF-width, so a
+       3'-6" footing zoomed to plan scale drew 4px wide plus a 1px stroke on each
+       side — roughly 6px for something that is really under a pixel. Across ~890
+       members that is what turns a plan into a grey mass. Below the legibility
+       threshold a member now draws as a plain dot: no stroke, no shadow, no
+       rounding, which is both honest about the scale and much cheaper. */
+    const s=S(f.cx,f.cy),tw=(f.w/2)*M.view.s,th=(f.h/2)*M.view.s;
+    const tiny=tw<2||th<2;
+    const hw=Math.max(tiny?1:2,tw),hh=Math.max(tiny?1:2,th);
     if(s.x+hw<-30||s.y+hh<-30||s.x-hw>W+30||s.y-hh>H+30)continue;
     ctx.globalAlpha=alpha; const sel=M.sel&&M.sel.kind==='foot'&&M.sel.id===f.no;
-    ctx.fillStyle=hexA(col,hot?0.95:(done?0.9:(pid?0.7:0.46))); ctx.strokeStyle=sel?'#fff':(done?'#10b981':hexA(col,hot?1:0.66)); ctx.lineWidth=sel?2:(done?1.4:1);
+    ctx.fillStyle=hexA(col,hot?0.95:(done?0.9:(pid?0.7:0.46)));
+    if(tiny&&!sel&&!hot){ ctx.fillRect(s.x-hw,s.y-hh,hw*2,hh*2); ctx.globalAlpha=1; continue; }
+    ctx.strokeStyle=sel?'#fff':(done?'#10b981':hexA(col,hot?1:0.66)); ctx.lineWidth=sel?2:(done?1.4:1);
     if(M.hovFoot===f.no||done){ctx.shadowColor=hexA(done?'#34d399':col,.95);ctx.shadowBlur=done?8:9;} ctx.beginPath();rr(ctx,s.x-hw,s.y-hh,hw*2,hh*2,1.5);ctx.fill();ctx.shadowBlur=0;ctx.stroke();
     if(done && Math.min(hw,hh)>=10){ const r=Math.min(hw,hh)*0.55; ctx.strokeStyle='rgba(255,255,255,.72)'; ctx.lineWidth=Math.max(1,r*0.2); ctx.lineCap='round'; ctx.lineJoin='round'; ctx.beginPath(); ctx.moveTo(s.x-r*0.5,s.y+r*0.02); ctx.lineTo(s.x-r*0.13,s.y+r*0.4); ctx.lineTo(s.x+r*0.54,s.y-r*0.42); ctx.stroke(); }   // subtle ✓, only when zoomed in on a footing
     if(M.layers.rfi&&_footRFI[f.no]){ ctx.strokeStyle=RFI_CYAN;ctx.lineWidth=2;ctx.beginPath();rr(ctx,s.x-hw,s.y-hh,hw*2,hh*2,1.5);ctx.stroke();   // RFI indicator = cyan outline + a constant-size corner badge (clearer than a faint tint, esp. for a whole family)

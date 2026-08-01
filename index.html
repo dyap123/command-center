@@ -761,6 +761,70 @@ function applyModelFilter(){
   M.base=null; buildGeo(); buildModelPins(); projectSiteStatus();
   renderLayerPanel(); if(onMap())repaint(); softUpdate();
 }
+/* ── 2D / 3D ─────────────────────────────────────────────────────────────────
+   The pane loads /detailing-3d in embed mode. Level follows the 2D filter, so
+   switching to 3D shows the storey you were reading. Once loaded it is driven by
+   postMessage — reloading the iframe to change selection would rebuild the scene. */
+function viewerSrc(){
+  const lv = (M.mLevels && M.mLevels.length===1) ? M.mLevels[0] : 'all';
+  return `/detailing-3d?embed=1&level=${encodeURIComponent(lv)}`;
+}
+/* The iframe is held OUTSIDE the render tree and re-attached after each render.
+   renderBody() rebuilds the whole map pane, so an iframe created inside it is
+   destroyed on the next render — and with it a viewer that takes ~10 s to load. Kept
+   in a variable, it survives tab switches and filter changes with its scene intact. */
+let _viewer3d=null;
+function ensureViewer3D(){
+  if(_viewer3d)return _viewer3d;
+  const f=document.createElement('iframe');
+  f.id='viewer3d'; f.src=viewerSrc();
+  f.style.cssText='width:100%;height:100%;border:0;display:block';
+  f.allow='fullscreen';
+  f.addEventListener('load',()=>{ f.dataset.ready='1'; },{once:true});
+  _viewer3d=f; return f;
+}
+/** Re-attach the persistent iframe to the freshly rendered pane. Called by renderMap. */
+function mount3D(){
+  const pane=document.getElementById('pane3d'), wrap=document.getElementById('canvaswrap');
+  if(!pane)return;
+  if(M.view3d){
+    const f=ensureViewer3D();
+    if(f.parentElement!==pane)pane.appendChild(f);
+    pane.style.display='block';
+    if(wrap)wrap.style.visibility='hidden';
+  }else{
+    pane.style.display='none';
+    if(wrap)wrap.style.visibility='visible';
+  }
+}
+function setView3D(on){
+  if(M.view3d===!!on)return;
+  M.view3d=!!on;
+  renderBody();          // repaints the toggle and rebuilds the pane
+  mount3D();             // then re-attaches the surviving viewer
+  if(!on&&onMap())repaint();
+}
+/* Send the current selection to the 3D pane, opening it if needed. `f.no` is the
+   RTDB-safe key ($ -> -); the viewer wants the RAW globalId, so use f.id. */
+function openDetail3D(globalId){
+  if(!globalId)return toast('Select an element first','warn');
+  if(!M.view3d)setView3D(true);
+  const f=ensureViewer3D();
+  const post=()=>{ if(f.contentWindow) f.contentWindow.postMessage({type:'yapgrid',cmd:'focus',id:globalId}, location.origin); };
+  // A freshly created iframe has not loaded yet; the viewer also needs a moment after
+  // load to build the level before it can resolve an element.
+  if(f.dataset.ready) setTimeout(post,60);
+  else f.addEventListener('load',()=>setTimeout(post,1200),{once:true});
+}
+window.setView3D=setView3D; window.openDetail3D=openDetail3D;
+/* The viewer reports what was picked in 3D, so the 2D plan can follow it. */
+addEventListener('message',(ev)=>{
+  if(ev.origin!==location.origin)return;
+  const m=ev.data; if(!m||m.type!=='yapgrid'||m.cmd!=='selected'||!m.id)return;
+  const key=(window.om&&om.key)?om.key(m.id):m.id;
+  const f=(M.footings||[]).find(x=>String(x.no)===String(key));
+  if(f){ M.sel={kind:'foot',id:f.no,data:f}; if(!M.view3d){ openDetail(M.sel); repaint(); } }
+});
 function toggleModelLevel(lv){ lv=+lv;
   const i=M.mLevels.indexOf(lv);
   if(i>=0){ if(M.mLevels.length===1)return toast('At least one level has to stay on','warn'); M.mLevels.splice(i,1); }
@@ -840,7 +904,7 @@ const INSP_STAGES=['','READY','PASS','FAIL'], INSP_LABEL={'':'Not started',READY
    columns/walls are vertical members that clutter a pour plan. Foundation + pour-plan
    layers is 890 elements. Persisted, so a super's choice survives a reload. */
 const M={ layers:{footings:true,embeds:true,pours:true,rfi:true,markups:true,grid:true},
-  mLevels:null, mLayers:null,
+  mLevels:null, mLayers:null, view3d:false,
   view:{tx:0,ty:0,s:1,base:1,init:false}, box:{w:1000,h:700},
   footings:[], byNo:{}, base:null, ox:0, oy:0, planW:0, planH:0, gridCols:[], gridRows:[], emb:null, calib:{dx:0,dy:0,sx:1,sy:1},
   sel:null, hovFoot:null, hovPour:null, selPour:null, tool:'pan', scrollMode:'pan', dockOpen:true, colorMode:'status', seqFilter:'ALL', calibMode:false, snapEmbeds:true, userView:false, drag:null, regionDraw:null, rfiLabel:'number', search:'', searchSets:null };   // rfiLabel: number | name | off — what to print inside each RFI zone
@@ -996,6 +1060,7 @@ function renderMap(b){
     <div style="flex-shrink:0;display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:11px 16px;border-bottom:1px solid rgba(255,255,255,.06)">
       <div style="font-size:13px;font-weight:650;display:flex;align-items:baseline;gap:9px">Foundation Map <span class="mono" style="font-size:10.5px;color:#6B7280;font-weight:400">${M.footings.filter(f=>!f.del).length} footings · ${Object.values(_poursCache).length} pours · live</span></div>
       <div class="seg"><button class="segbtn on">Explore</button><button class="segbtn">Assign</button><button class="segbtn">Footing</button></div>
+      <div class="seg" title="2D plan, or the same model in 3D">${['2D','3D'].map(v=>`<button class="segbtn ${M.view3d===(v==='3D')?'on':''}" onclick="setView3D(${v==='3D'})">${v}</button>`).join('')}</div>
       <div style="display:flex;align-items:center;gap:7px"><span class="mono" style="font-size:10px;color:#5B636F">COLOR</span>
         <div class="seg">${['Status','Sequence'].map(c=>`<button class="segbtn ${M.colorMode===c.toLowerCase()?'on':''}" onclick="setColorMode('${c.toLowerCase()}')">${c}</button>`).join('')}</div></div>
       <div style="flex:1"></div>
@@ -1018,6 +1083,11 @@ function renderMap(b){
       <div style="display:flex;gap:14px;flex-wrap:wrap">${[['#34d399','Complete'],['#fbbf24','In progress'],['#38bdf8','Scheduled'],['#EF4444','RFI hold'],['#ec4899','Spread ftg'],['#a78bfa','Pile cap'],['#5b6b86','Grade beam']].map(g=>`<div style="display:flex;align-items:center;gap:5px"><span style="width:9px;height:9px;border-radius:2px;background:${g[0]}"></span><span style="font-size:10.5px;color:#8A92A0">${g[1]}</span></div>`).join('')}</div>
     </div>
     <div style="flex:1;display:flex;min-height:0;position:relative">
+      <!-- The 3D pane is the real viewer in an iframe, so there is one model and one
+           renderer rather than a second one to keep consistent. It sits OVER the canvas
+           rather than replacing it: the canvas keeps its pan/zoom/selection state, and
+           toggling back is instant instead of a rebuild. Created lazily on first use. -->
+      <div id="pane3d" style="display:none;position:absolute;inset:0;z-index:4;background:#090C11"></div>
       <div id="canvaswrap" style="flex:1;position:relative;overflow:hidden;background:#090C11">
         <div style="position:absolute;inset:0;background:radial-gradient(ellipse 58% 56% at 50% 46%,rgba(74,100,140,.22),rgba(44,60,86,.07) 46%,transparent 72%);pointer-events:none"></div>
         <canvas id="mapcanvas" style="position:absolute;inset:0;cursor:grab;touch-action:none;overscroll-behavior:none"></canvas>
@@ -1047,6 +1117,7 @@ function renderMap(b){
   const ro=new ResizeObserver(()=>{ _cvRect=null; const r=wrap.getBoundingClientRect(); M.box={w:r.width,h:r.height}; if(!M.userView||!M.view.init)fitMap(); else repaint(); }); ro.observe(wrap);
   wireMap();
   const r=wrap.getBoundingClientRect(); M.box={w:r.width,h:r.height}; fitMap();
+  mount3D();   // re-attach the persistent 3D viewer, which this render just detached
 }
 function renderLayerPanel(){ const host=document.getElementById('layerpanel'); if(!host)return;
   const rows=[['footings','#22C55E',M.footings.filter(f=>!f.del).length,'Footings'],['embeds','#3B82F6',Object.keys(DATA.pins).length,'Embeds'],['pours','#A855F7',Object.values(_poursCache).length,'Pours'],['rfi',RFI_CYAN,Object.keys(DATA.rfi).length,'RFIs'],['markups','#F59E0B',Object.keys(DATA.markups).length,'Markups'],['grid','#566072',(M.gridCols||[]).length+'×'+(M.gridRows||[]).length,'Grid']];
@@ -1528,7 +1599,8 @@ function openDetail(hit){
       ${(()=>{ const ids=_footEmb[f.no]||[]; if(!ids.length)return ''; const pills=ids.map(id=>{const e=DATA.pins[id]; if(!e)return ''; const st=pinState(e); const c=(e.stubColumn&&!e.installed)?'#FF9650':PIN_COL[st]; return `<span onclick="openEmbedFromFooting('${esc(id)}')" title="${e.installed?'Installed':'To install'}${e.knifePlate?' · knife plate':''}" style="cursor:pointer;font-size:9px;font-weight:600;padding:2px 7px;border-radius:5px;background:${hexA(c,.16)};color:${c};border:1px solid ${hexA(c,.3)}">${esc(e.embedId||id)}${e.installed?' ✓':''}</span>`;}).join(''); return `<div style="margin-top:12px;border-top:1px solid rgba(255,255,255,.08);padding-top:10px"><div class="mono" style="font-size:10px;color:#7A8290;letter-spacing:.5px;margin-bottom:7px">EMBEDS · ${ids.length}</div><div style="display:flex;flex-wrap:wrap;gap:5px">${pills}</div></div>`; })()}
       ${(()=>{ const ids=_footRFI[f.no]||[]; if(!ids.length)return ''; const pills=ids.map(id=>{const r=DATA.rfi[id]; if(!r)return ''; return `<span onclick="focusRfi('${esc(id)}')" title="${esc(r.title||'')}" style="cursor:pointer;font-size:9px;font-weight:600;padding:2px 7px;border-radius:5px;background:${hexA(RFI_CYAN,.16)};color:${RFI_CYAN};border:1px solid ${hexA(RFI_CYAN,.35)}">${esc(r.number||'RFI')}</span>`;}).join(''); return `<div style="margin-top:12px;border-top:1px solid rgba(255,255,255,.08);padding-top:10px"><div class="mono" style="font-size:10px;color:${RFI_CYAN};letter-spacing:.5px;margin-bottom:7px">RFIs · ${ids.length}</div><div style="display:flex;flex-wrap:wrap;gap:5px">${pills}</div></div>`; })()}
       ${inspBlock('foot_'+f.no)}
-      ${f.id?`<a class="btn" style="width:100%;margin-top:12px" href="${om.viewerUrl(f.id)}" target="_blank"><span class="ms" style="font-size:15px">view_in_ar</span> View in 3D model</a>`:''}
+      ${f.id?`<button class="btn" style="width:100%;margin-top:12px" onclick="openDetail3D('${esc(f.id)}')"><span class="ms" style="font-size:15px">view_in_ar</span> Open detail in 3D</button>
+      <a class="btn" style="width:100%;margin-top:6px" href="${om.viewerUrl(f.id)}" target="_blank"><span class="ms" style="font-size:15px">open_in_new</span> Open 3D in a new tab</a>`:''}
       <a class="btn" style="width:100%;margin-top:8px" href="${APP_URLS.cup}" target="_blank"><span class="ms" style="font-size:15px">open_in_new</span> Edit foundations in CUP</a>`;
   } else if(hit.kind==='pour'){ const p=hit.data,c=POURCOL[p.status]||'#566072';
     body=`<div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><span style="width:9px;height:9px;border-radius:2px;background:${c}"></span><span style="font-size:13px;font-weight:700">${esc(p.name)}</span></div>

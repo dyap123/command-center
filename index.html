@@ -360,7 +360,15 @@ function startCCSync(){ if(_cc)return; _cc=true;
   ccListen('mapGrid',v=>{ DATA.mapGrid=v; applyGrid(); });
   ccListen('feed',v=>{ DATA.feed=v||{}; if(STATE.activeTab==='dashboard')renderBody(); });
   ccListen('schedule',v=>{ DATA.schedule=v; if(STATE.activeTab==='schedule')renderBody(); });
-  if(ME.uid){ ccListen('prefs/'+ME.uid,v=>{ if(v&&v.layers){ Object.assign(M.layers,v.layers); if(onMap()){renderLayerPanel();repaint();} } });
+  /* ⚠ This fires on our OWN writes too. Assign the fields straight into M — never call
+     setViewMode() from here, because that persists, which fires this again, forever. */
+  if(ME.uid){ ccListen('prefs/'+ME.uid,v=>{ if(!v)return;
+                if(v.layers)Object.assign(M.layers,v.layers);
+                if(v.gridFams)Object.assign(M.gridFams,v.gridFams);
+                if(v.snapEmbeds!=null)M.snapEmbeds=!!v.snapEmbeds;
+                if(v.cluster!=null)M.cluster=!!v.cluster;
+                if(v.viewMode&&VIEW_MODES[v.viewMode])M.viewMode=v.viewMode;
+                if(onMap()){renderLayerPanel();repaint();} });
               ccListen('users',v=>{ DATA.users=v||{}; if(STATE.activeTab==='admin')renderBody(); });
               if(realRoleKey()==='admin'){ ccListen('access_requests',v=>{ DATA.pending=v||{}; if(STATE.activeTab==='admin')renderBody(); });
               ccListen('allowlist',v=>{ DATA.allowlist=v||{}; if(STATE.activeTab==='admin')renderBody(); }); } }
@@ -837,6 +845,53 @@ function openDetail3D(globalId){
   else f.addEventListener('load',()=>setTimeout(post,1200),{once:true});
 }
 window.setView3D=setView3D; window.openDetail3D=openDetail3D;
+
+/* THREE VIEW MODES, ONE CONTROL.
+ *
+ * A mode is a PRESET over M, never a code path. draw() branches on M — on layers, grid
+ * families, cluster, snap — and never on M.viewMode. Two things fall out of that: a
+ * super can pick Simple and then turn RFIs back on without landing somewhere the
+ * renderer has never been, and there is no third renderer to keep consistent with the
+ * other two.
+ *
+ *   Full    the YapGrid 3D model, for understanding a condition
+ *   Plan    the accurate 2D drawing: true outlines, real embed plates at true positions
+ *   Simple  the fast read: boxes, dots snapped into their member, one grid
+ *
+ * Re-picking the mode you are already on re-applies the preset, i.e. it doubles as a
+ * reset — which is what the dot next to the active label is telling you is available.
+ */
+const VIEW_MODES={
+  full:  {label:'Full', icon:'deployed_code', d3:true},
+  plan:  {label:'Plan', icon:'architecture', d3:false,
+          layers:{footings:1,embeds:1,pours:1,rfi:1,markups:1,grid:1},
+          gridFams:{main:1,west:0,canopy:0,other:0},
+          snapEmbeds:false, cluster:true, rfiLabel:'number'},
+  simple:{label:'Simple', icon:'blur_on', d3:false,
+          layers:{footings:1,embeds:1,pours:1,rfi:1,markups:0,grid:1},
+          gridFams:{main:1,west:0,canopy:0,other:0},
+          snapEmbeds:true, cluster:true, rfiLabel:'off'},
+};
+function persistView(){ saveJSON('cc_view_mode',M.viewMode); saveJSON('cc_grid_fams',M.gridFams);
+  if(typeof ME!=='undefined'&&ME&&ME.uid) ccUpdate('prefs/'+ME.uid,
+    {viewMode:M.viewMode,layers:M.layers,gridFams:M.gridFams,snapEmbeds:M.snapEmbeds,cluster:M.cluster}).catch(()=>{}); }
+function setViewMode(id){
+  const p=VIEW_MODES[id]||VIEW_MODES.plan; M.viewMode=VIEW_MODES[id]?id:'plan'; M.viewDirty=false;
+  if(p.layers) for(const k in p.layers) M.layers[k]=!!p.layers[k];
+  if(p.gridFams){ M.gridFams={}; for(const k in p.gridFams) M.gridFams[k]=!!p.gridFams[k]; }
+  if(p.snapEmbeds!=null) M.snapEmbeds=!!p.snapEmbeds;
+  if(p.cluster!=null) M.cluster=!!p.cluster;
+  if(p.rfiLabel) M.rfiLabel=p.rfiLabel;
+  buildPinSnap(); persistView();
+  const was=M.view3d; setView3D(!!p.d3);
+  if(was===!!p.d3){ renderBody(); if(onMap())repaint(); }   // setView3D early-returns when unchanged, so it did not re-render
+}
+window.setViewMode=setViewMode;
+function toggleGridFam(id){ M.gridFams[id]=!M.gridFams[id]; M.viewDirty=true;
+  persistView(); renderLayerPanel(); repaint(); }
+function toggleCluster(){ M.cluster=!M.cluster; M.viewDirty=true;
+  persistView(); renderLayerPanel(); repaint(); }
+window.toggleGridFam=toggleGridFam; window.toggleCluster=toggleCluster;
 /* The viewer reports what was picked in 3D, so the 2D plan can follow it. */
 addEventListener('message',(ev)=>{
   if(ev.origin!==location.origin)return;
@@ -860,6 +915,21 @@ function loadSiteModel(){
   return om.load().then(()=>{
     if(!M.mLevels) M.mLevels=(loadJSON('cc_m_levels')||om.FOUNDATION_LEVELS).slice();
     if(!M.mLayers) M.mLayers=(loadJSON('cc_m_layers')||om.POUR_PLAN_LAYERS).slice();
+    /* Restore the view mode BEFORE the first projection, so the map never paints once in
+       the default mode and then again in the real one. Preset fields are applied, then
+       any saved per-family overrides on top — the mode is the starting point, not a cage. */
+    const savedMode=loadJSON('cc_view_mode');
+    if(savedMode&&VIEW_MODES[savedMode]&&savedMode!==M.viewMode){
+      const pr=VIEW_MODES[savedMode]; M.viewMode=savedMode;
+      if(pr.layers) for(const k in pr.layers) M.layers[k]=!!pr.layers[k];
+      if(pr.gridFams){ M.gridFams={}; for(const k in pr.gridFams) M.gridFams[k]=!!pr.gridFams[k]; }
+      if(pr.snapEmbeds!=null)M.snapEmbeds=!!pr.snapEmbeds;
+      if(pr.cluster!=null)M.cluster=!!pr.cluster;
+      if(pr.rfiLabel)M.rfiLabel=pr.rfiLabel;
+      M.view3d=!!pr.d3;
+    }
+    const savedFams=loadJSON('cc_grid_fams');
+    if(savedFams&&typeof savedFams==='object'){ Object.assign(M.gridFams,savedFams); M.viewDirty=true; }
     GEO=om.asFoundationGeo({levels:M.mLevels,layers:M.mLayers}); MODEL_OK=true;
     const stray=om.strays();
     if(stray.length) console.warn(`[command-center] ${stray.length} element(s) excluded from the drawing `
@@ -972,6 +1042,7 @@ const INSP_STAGES=['','READY','PASS','FAIL'], INSP_LABEL={'':'Not started',READY
    assigns straight into this object. */
 const M={ layers:{footings:true,embeds:true,pours:true,rfi:true,markups:true,grid:true},
   gridFams:{main:true,west:false,canopy:false,other:false}, cluster:true,
+  viewMode:'plan', viewDirty:false,
   mLevels:null, mLayers:null, view3d:false,
   view:{tx:0,ty:0,s:1,base:1,init:false}, box:{w:1000,h:700},
   footings:[], byNo:{}, base:null, ox:0, oy:0, planW:0, planH:0, gridCols:[], gridRows:[], emb:null, calib:{dx:0,dy:0,sx:1,sy:1},
@@ -1074,6 +1145,8 @@ function buildModelPins(){
     const s=st[e.key]||st[e.id]||{};
     out[e.key]={ _world:true, _model:true, x:e.x, y:e.y, host:e.hostKey||e.host, globalId:e.id,
       embedId:e.joinKey||e.mark, mark:e.mark, level:e.level, el:e.el,
+      // true plan footprint (world px) + rotation, so the map can draw the actual plate
+      fk:e.fk, yaw:e.yaw, fw:e.fw, fl:e.fl, famKind:e.famKind,
       installed:!!s.installed, installedAt:s.installedAt||null, installedBy:s.installedBy||null,
       delivery:s.delivery||'none', deliveredAt:s.deliveredAt||null, deliveredBy:s.deliveredBy||null,
       stubDelivery:s.stubDelivery||null, stubColumn:s.stubColumn||false, stubType:s.stubType||null,
@@ -1084,8 +1157,13 @@ function buildModelPins(){
 }
 
 let _pinSnap={}, _footEmb={};
+/* Two separate jobs that used to be one.
+   _footEmb (which embeds live in which member) is needed for clustering, the footing
+   detail panel and openEmbedFromFooting — regardless of snapping. _pinSnap (the
+   fanned-out decorative positions) is only for the snap display mode. The early return
+   used to skip both, so turning snapping off also emptied the host grouping. */
 function buildPinSnap(){ _pinSnap={}; _footEmb={};
-  if(!M.snapEmbeds||!M.base||!DATA.pins) return;
+  if(!M.base||!DATA.pins) return;
   const fts=(M.footings||[]).filter(f=>!f.del&&!f.isBeam).map(f=>({f,wx:f.cx,wy:f.cy,hw:Math.max(7,f.w/2),hh:Math.max(7,f.h/2)}));
   if(!fts.length) return;
   const byNo=new Map(fts.map((t,i)=>[t.f.no,i]));
@@ -1101,12 +1179,16 @@ function buildPinSnap(){ _pinSnap={}; _footEmb={};
       if(bi<0||bd>TH)continue;             // legacy fallback: nearest within ~180 world-px
     }
     if(bi<0)continue; if(!groups.has(bi))groups.set(bi,[]); groups.get(bi).push(id); }
+  for(const [fi,ids] of groups) _footEmb[fts[fi].f.no]=ids.slice();
+  if(!M.snapEmbeds) return;   // grouping always; the fan-out only when we are displaying it
   for(const [fi,ids] of groups){ const f=fts[fi], k=ids.length, cols=Math.ceil(Math.sqrt(k)), rows=Math.ceil(k/cols);
-    _footEmb[f.f.no]=ids.slice();
     ids.forEach((id,i)=>{ const cx=i%cols, cy=Math.floor(i/cols);
       const fx=cols>1?(cx/(cols-1)-0.5):0, fy=rows>1?(cy/(rows-1)-0.5):0;
       _pinSnap[id]={x:f.wx+fx*f.hw*1.3, y:f.wy+fy*f.hh*1.3}; }); } }
-function pinPos(id,p){ const s=_pinSnap[id]; if(s)return s; return p._world?{x:p.x,y:p.y}:embWorld(p.x,p.y); }
+/* Once we are drawing an embed's TRUE plate at its true size, the fanned-out position
+   stops being a legibility aid and becomes a lie — a real shape at a made-up spot. Above
+   the plate threshold, truth wins no matter what the snap toggle says. */
+function pinPos(id,p){ const s=(PPF()<LOD.plate)&&_pinSnap[id]; if(s)return s; return p._world?{x:p.x,y:p.y}:embWorld(p.x,p.y); }
 function openEmbedFromFooting(id){ const e=DATA.pins[id]; if(e)openDetail({kind:'pin',id,data:e}); }
 window.openEmbedFromFooting=openEmbedFromFooting;
 async function syncMap(){ const ic=document.getElementById('syncMapIcon'); if(ic)ic.style.animation='spin .8s linear infinite';
@@ -1122,7 +1204,7 @@ async function syncMap(){ const ic=document.getElementById('syncMapIcon'); if(ic
   if(ic)ic.style.animation='';
 }
 window.syncMap=syncMap;
-function toggleSnap(){ M.snapEmbeds=!M.snapEmbeds; buildPinSnap(); renderLayerPanel(); repaint(); }
+function toggleSnap(){ M.snapEmbeds=!M.snapEmbeds; M.viewDirty=true; buildPinSnap(); persistView(); renderLayerPanel(); repaint(); }
 function toggleGridSrc(){ /* single real digitized grid now — no source toggle */ }
 window.toggleGridSrc=toggleGridSrc;
 window.toggleSnap=toggleSnap;
@@ -1146,7 +1228,7 @@ function renderMap(b){
     <div style="flex-shrink:0;display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:11px 16px;border-bottom:1px solid rgba(255,255,255,.06)">
       <div style="font-size:13px;font-weight:650;display:flex;align-items:baseline;gap:9px">Foundation Map <span class="mono" style="font-size:10.5px;color:#6B7280;font-weight:400">${M.footings.filter(f=>!f.del).length} footings · ${Object.values(_poursCache).length} pours · live</span></div>
       <div class="seg"><button class="segbtn on">Explore</button><button class="segbtn">Assign</button><button class="segbtn">Footing</button></div>
-      <div class="seg" title="2D plan, or the same model in 3D">${['2D','3D'].map(v=>`<button class="segbtn ${M.view3d===(v==='3D')?'on':''}" onclick="setView3D(${v==='3D'})">${v}</button>`).join('')}</div>
+      <div class="seg" title="Full = the 3D model · Plan = the accurate 2D drawing · Simple = the fast read. Re-pick the active one to reset it.">${Object.entries(VIEW_MODES).map(([k,v])=>`<button class="segbtn ${M.viewMode===k?'on':''}" onclick="setViewMode('${k}')" style="display:inline-flex;align-items:center;gap:5px"><span class="ms" style="font-size:14px">${v.icon}</span>${v.label}${M.viewMode===k&&M.viewDirty?'<span style="opacity:.55">·</span>':''}</button>`).join('')}</div>
       <div style="display:flex;align-items:center;gap:7px"><span class="mono" style="font-size:10px;color:#5B636F">COLOR</span>
         <div class="seg">${['Status','Sequence'].map(c=>`<button class="segbtn ${M.colorMode===c.toLowerCase()?'on':''}" onclick="setColorMode('${c.toLowerCase()}')">${c}</button>`).join('')}</div></div>
       <div style="flex:1"></div>
@@ -1223,7 +1305,11 @@ function renderLayerPanel(){ const host=document.getElementById('layerpanel'); i
     return `<div class="mono" style="font-size:10px;color:#5B636F;letter-spacing:1px;margin-bottom:7px">LEVEL</div>
       <div style="margin-bottom:11px">${lv.map(l=>chip(M.mLevels.includes(l),'EL '+l,`<span style="opacity:.6;font-weight:400"> ${counts[l]||0}</span>`,`toggleModelLevel(${l})`)).join('')}</div>
       <div class="mono" style="font-size:10px;color:#5B636F;letter-spacing:1px;margin-bottom:7px">SHOW ON PLAN</div>
-      <div style="margin-bottom:13px">${CLASSES.filter(([id])=>om.elements().some(e=>e.layer===id)).map(([id,label])=>chip(M.mLayers.includes(id),label,'',`toggleModelLayer('${id}')`)).join('')}</div>`;
+      <div style="margin-bottom:13px">${CLASSES.filter(([id])=>om.elements().some(e=>e.layer===id)).map(([id,label])=>chip(M.mLayers.includes(id),label,'',`toggleModelLayer('${id}')`)).join('')}</div>
+      <div class="mono" style="font-size:10px;color:#5B636F;letter-spacing:1px;margin-bottom:7px" title="This site has four interleaved grids. Drawing them together is what made the plan unreadable.">GRID</div>
+      <div style="margin-bottom:13px">${(om.GRID_FAMILIES||[]).map(g=>{
+        const n=(M.gridCols||[]).filter(c=>c.fam===g.id).length+(M.gridRows||[]).filter(c=>c.fam===g.id).length;
+        return n?chip(!!M.gridFams[g.id],g.label,`<span style="opacity:.6;font-weight:400"> ${n}</span>`,`toggleGridFam('${g.id}')`):''; }).join('')}</div>`;
   })() : '';
   host.innerHTML=mdl+`<div class="mono" style="font-size:10px;color:#5B636F;letter-spacing:1px;margin-bottom:9px">LAYERS</div>`+rows.map(([k,c,n,l])=>{const on=M.layers[k];return `<div onclick="toggleLayer('${k}')" style="display:flex;align-items:center;gap:10px;padding:6px;border-radius:9px;cursor:pointer;background:${on?'rgba(255,255,255,.03)':'transparent'}">
     <span style="width:10px;height:10px;border-radius:3px;background:${c};box-shadow:0 0 8px ${hexA(c,.6)}"></span>
@@ -1233,10 +1319,14 @@ function renderLayerPanel(){ const host=document.getElementById('layerpanel'); i
     <span class="ms" style="font-size:16px;color:${M.rfiLabel==='off'?'#5B636F':RFI_CYAN}">${M.rfiLabel==='off'?'label_off':'label'}</span>
     <span style="flex:1;font-size:12px;color:#E6E9EF">RFI labels</span>
     <span class="mono" style="font-size:10px;font-weight:600;color:${M.rfiLabel==='off'?'#6B7280':RFI_CYAN}">${M.rfiLabel==='name'?'NAME':M.rfiLabel==='off'?'OFF':'#'}</span></div>`:'')
-  +`<div onclick="toggleSnap()" title="Snap each embed onto its nearest footing (map only — EmbedYap unchanged)" style="display:flex;align-items:center;gap:10px;padding:6px;margin-top:6px;border-top:1px solid rgba(255,255,255,.06);padding-top:10px;border-radius:9px;cursor:pointer">
+  +`<div onclick="toggleSnap()" title="Fan embeds out inside their member so they can be counted. Ignored once the map is zoomed in far enough to draw each plate at its true size and position." style="display:flex;align-items:center;gap:10px;padding:6px;margin-top:6px;border-top:1px solid rgba(255,255,255,.06);padding-top:10px;border-radius:9px;cursor:pointer">
     <span class="ms" style="font-size:16px;color:${M.snapEmbeds?'#3B82F6':'#5B636F'}">${M.snapEmbeds?'my_location':'location_searching'}</span>
     <span style="flex:1;font-size:12px;font-weight:${M.snapEmbeds?600:400};color:${M.snapEmbeds?'#E6E9EF':'#6B7280'}">Snap embeds to footings</span>
-    <span class="ms" style="font-size:18px;color:${M.snapEmbeds?'#3B82F6':'#5B636F'}">${M.snapEmbeds?'toggle_on':'toggle_off'}</span></div>`;
+    <span class="ms" style="font-size:18px;color:${M.snapEmbeds?'#3B82F6':'#5B636F'}">${M.snapEmbeds?'toggle_on':'toggle_off'}</span></div>`
+  +`<div onclick="toggleCluster()" title="Zoomed out, show one count badge per member instead of a pile of overlapping dots" style="display:flex;align-items:center;gap:10px;padding:6px;border-radius:9px;cursor:pointer">
+    <span class="ms" style="font-size:16px;color:${M.cluster?'#3B82F6':'#5B636F'}">${M.cluster?'workspaces':'scatter_plot'}</span>
+    <span style="flex:1;font-size:12px;font-weight:${M.cluster?600:400};color:${M.cluster?'#E6E9EF':'#6B7280'}">Cluster embeds</span>
+    <span class="ms" style="font-size:18px;color:${M.cluster?'#3B82F6':'#5B636F'}">${M.cluster?'toggle_on':'toggle_off'}</span></div>`;
 }
 function renderDock(){ const dock=document.getElementById('dock'); if(!dock)return;
   const pours=Object.values(_poursCache); const liveFt=M.footings.filter(f=>!f.del);
@@ -1373,8 +1463,10 @@ function focusRfi(id){ const r=DATA.rfi[id]; if(!r)return; if(STATE.activeTab!==
 window.focusRfi=focusRfi;
 function setColorMode(m){ M.colorMode=m; renderBody(); }
 function setSeq(s){ M.seqFilter=s; M.selPour=null; renderBody(); }
-function toggleLayer(k){ M.layers[k]=!M.layers[k]; renderLayerPanel(); repaint(); if(ME.uid)ccUpdate('prefs/'+ME.uid,{layers:M.layers}).catch(()=>{}); }
-function cycleRfiLabel(){ const o=['number','name','off']; M.rfiLabel=o[(o.indexOf(M.rfiLabel||'number')+1)%o.length]; renderLayerPanel(); repaint(); }   // map label inside RFI zones: #, name, or hidden
+// Any manual override marks the mode "customised" — the dot on the active tab, and a
+// hint that re-picking that tab puts it back.
+function toggleLayer(k){ M.layers[k]=!M.layers[k]; M.viewDirty=true; renderLayerPanel(); repaint(); persistView(); }
+function cycleRfiLabel(){ const o=['number','name','off']; M.rfiLabel=o[(o.indexOf(M.rfiLabel||'number')+1)%o.length]; M.viewDirty=true; renderLayerPanel(); repaint(); }   // map label inside RFI zones: #, name, or hidden
 window.cycleRfiLabel=cycleRfiLabel;
 /* ---- Map search: find footings / embeds / RFIs / pours and fly to them (CUP-style, with a results list) ---- */
 function mapSearchMatches(q){ q=String(q||'').toLowerCase().trim(); if(!q)return []; const out=[]; const num=q.replace('#','');
@@ -1605,21 +1697,83 @@ function drawFootings(ctx){ const isoOn=!!M.selPour, W=M.box.w, H=M.box.h;
 }
 function pinState(p){ if(p.installed)return'installed'; if(p.nextPour)return'next'; return'todo'; }
 let _hasUrgent=false;
+/* Embeds, in four tiers.
+ *
+ * A 16" plate is 1.3 ft. At the fit view that is three quarters of ONE pixel, so a dot
+ * is not a simplification — it is the only honest thing to draw. But we now know each
+ * embed's real family, plate size and plan rotation, so once the drawing is big enough
+ * the dot can give way to the actual footprint at the actual angle.
+ *
+ *   < 2.8 ppf   3+ embeds in one member collapse to a single count badge
+ *   any         a coloured dot
+ *   >= 3.5 ppf  the true plate: real size, real yaw
+ *   >= 6.0 ppf  the mark
+ */
 function drawPins(ctx){ _hasUrgent=false;
-  // pins scale with zoom so the zoomed-out launch view isn't a sea of big circles
+  const ppf=PPF(), solo=ppf>=LOD.pinSolo, plates=ppf>=LOD.plate, marks=ppf>=LOD.mark;
   const rb=Math.max(2.2,Math.min(7,3.4*Math.sqrt(Math.max(.2,M.view.s/(M.view.base||1))))), km=Math.max(3,rb*0.85), kd=Math.max(1.8,rb*0.5);
-  for(const [id,p] of Object.entries(DATA.pins)){ if(typeof p.x!=='number')continue; const pp=pinPos(id,p); const s=S(pp.x,pp.y);
-    if(s.x<-30||s.y<-30||s.x>M.box.w+30||s.y>M.box.h+30)continue; const sel=M.sel&&M.sel.kind==='pin'&&M.sel.id===id; ctx.globalAlpha=srchA('pin',id);
+
+  /* Zoomed out, eight anchor bolts in one pile cap are eight overlapping dots — which
+     reads as one blob and hides the count that actually matters on a walk. Replace them
+     with the number, coloured by how far along the group is. */
+  const hidden=new Set();
+  if(M.cluster&&!solo){ ctx.textAlign='center'; ctx.textBaseline='middle';
+    for(const no in _footEmb){ const ids=_footEmb[no]; if(ids.length<3)continue;
+      const f=M.byNo[no]; if(!f||f.del)continue;
+      const s=S(f.cx,f.cy); ids.forEach(i=>hidden.add(i));
+      if(s.x<-30||s.y<-30||s.x>M.box.w+30||s.y>M.box.h+30)continue;
+      const n=ids.length, done=ids.reduce((k,i)=>k+((DATA.pins[i]&&DATA.pins[i].installed)?1:0),0);
+      const col=done===n?PIN_COL.installed:(done===0?PIN_COL.todo:PIN_COL.next);
+      ctx.beginPath();ctx.arc(s.x,s.y,8,0,6.2832);ctx.fillStyle=hexA(col,.92);ctx.fill();
+      ctx.lineWidth=1.3;ctx.strokeStyle='rgba(9,12,17,.85)';ctx.stroke();
+      ctx.fillStyle='#08090f';ctx.font="700 9px 'JetBrains Mono',monospace";ctx.fillText(String(n),s.x,s.y+0.5); }
+    ctx.textAlign='left'; ctx.textBaseline='alphabetic'; }
+
+  const labels=[];
+  for(const [id,p] of Object.entries(DATA.pins)){ if(typeof p.x!=='number')continue;
+    const sel=M.sel&&M.sel.kind==='pin'&&M.sel.id===id;
+    if(hidden.has(id)&&!sel)continue;
+    const pp=pinPos(id,p); const s=S(pp.x,pp.y);
+    if(s.x<-40||s.y<-40||s.x>M.box.w+40||s.y>M.box.h+40)continue;
+    ctx.globalAlpha=srchA('pin',id);
     const col=(p.stubColumn&&!p.installed)?'#FF9650':PIN_COL[pinState(p)]; const urgent=p.rfi&&p.rfi.status==='Open';
     const r=sel?rb+1.6:rb;
-    if(urgent){ _hasUrgent=true; const pulse=1.5+2*Math.abs(Math.sin(Date.now()/350)); ctx.beginPath();ctx.arc(s.x,s.y,r+pulse,0,6.2832);ctx.fillStyle=hexA('#EF4444',.15);ctx.fill(); }
-    else if(rb>3.2){ ctx.beginPath();ctx.arc(s.x,s.y,r+2,0,6.2832);ctx.strokeStyle=hexA(col,.35);ctx.lineWidth=1.4;ctx.stroke(); }
-    ctx.beginPath();ctx.arc(s.x,s.y,r,0,6.2832);ctx.fillStyle=col;ctx.fill();ctx.lineWidth=sel?2:1.3;ctx.strokeStyle=sel?'#fff':'rgba(9,12,17,.85)';ctx.stroke();
-    if(p.knifePlate&&rb>3){ctx.save();ctx.translate(s.x-r-1,s.y-r-1);ctx.rotate(.785);ctx.fillStyle='#3B82F6';ctx.fillRect(-km/2,-km/2,km,km);ctx.restore();}
-    if(p.rfi){ctx.beginPath();ctx.arc(s.x+r,s.y-r,kd,0,6.2832);ctx.fillStyle=p.rfi.status==='Open'?'#EF4444':p.rfi.status==='Answered'?'#F59E0B':'#566072';ctx.fill();}
+    if(urgent&&solo){ _hasUrgent=true; const pulse=1.5+2*Math.abs(Math.sin(Date.now()/350)); ctx.beginPath();ctx.arc(s.x,s.y,r+pulse,0,6.2832);ctx.fillStyle=hexA('#EF4444',.15);ctx.fill(); }
+
+    if(plates&&p.fw>0){
+      /* The real thing. `mesh` families came from a tessellated bounding box rather
+         than a decomposed plate, so they draw dashed — the size is right, the outline
+         is an approximation, and the drawing should say so. */
+      const w=Math.max(1.5,p.fw*M.view.s), h=Math.max(1.5,p.fl*M.view.s);
+      ctx.save(); ctx.translate(s.x,s.y); ctx.rotate(p.yaw||0);
+      ctx.fillStyle=hexA(col,.55); ctx.fillRect(-w/2,-h/2,w,h);
+      ctx.lineWidth=sel?2:1.2; ctx.strokeStyle=sel?SEL_RING:col;
+      if(p.famKind==='mesh')ctx.setLineDash([4,3]);
+      ctx.strokeRect(-w/2,-h/2,w,h); ctx.setLineDash([]);
+      ctx.restore();
+      ctx.beginPath();ctx.arc(s.x,s.y,2,0,6.2832);ctx.fillStyle=col;ctx.fill();   // centre mark: a 0.7 ft plate is still findable
+    } else {
+      if(!urgent&&rb>3.2){ ctx.beginPath();ctx.arc(s.x,s.y,r+2,0,6.2832);ctx.strokeStyle=hexA(col,.35);ctx.lineWidth=1.4;ctx.stroke(); }
+      ctx.beginPath();ctx.arc(s.x,s.y,r,0,6.2832);ctx.fillStyle=col;ctx.fill();
+      ctx.lineWidth=sel?2:1.3;ctx.strokeStyle=sel?SEL_RING:'rgba(9,12,17,.85)';ctx.stroke();
+      // shape genuinely unknown (no family resolved) — say so rather than imply a size
+      if(plates&&!p.fw){ ctx.beginPath();ctx.arc(s.x,s.y,r+3.5,0,6.2832);ctx.setLineDash([2,2]);ctx.lineWidth=1;ctx.strokeStyle=hexA(col,.5);ctx.stroke();ctx.setLineDash([]); }
+    }
+
+    // Constant-size badges only once the embed itself is bigger than the badge.
+    if(plates){
+      if(p.knifePlate){ctx.save();ctx.translate(s.x-r-1,s.y-r-1);ctx.rotate(.785);ctx.fillStyle='#3B82F6';ctx.fillRect(-km/2,-km/2,km,km);ctx.restore();}
+      if(p.rfi){ctx.beginPath();ctx.arc(s.x+r,s.y-r,kd,0,6.2832);ctx.fillStyle=p.rfi.status==='Open'?'#EF4444':p.rfi.status==='Answered'?'#F59E0B':'#566072';ctx.fill();}
+    }
+    if(marks&&(p.mark||p.embedId)) labels.push({s,t:String(p.mark||p.embedId),a:ctx.globalAlpha});
     ctx.globalAlpha=1;
   }
-  if(_hasUrgent) scheduleAnim();
+  if(labels.length){ ctx.font="600 9px 'JetBrains Mono',monospace"; ctx.textAlign='center'; ctx.textBaseline='alphabetic';
+    for(const l of labels){ ctx.globalAlpha=l.a; ctx.fillStyle='rgba(9,12,17,.75)';
+      const w=ctx.measureText(l.t).width; ctx.fillRect(l.s.x-w/2-3,l.s.y-19,w+6,12);
+      ctx.fillStyle='rgba(226,236,248,.95)'; ctx.fillText(l.t,l.s.x,l.s.y-10); }
+    ctx.globalAlpha=1; ctx.textAlign='left'; }
+  if(_hasUrgent) scheduleAnim();   // only pulses while individual pins are actually drawn
 }
 // Pour outline = convex hull of its member footings (assigned via DATA.footingPours), in world space —
 // coordinate-clean (no stored polygon) and matches CUP's pourHull. Footing fill already encodes the pour.
@@ -1681,7 +1835,18 @@ function drawRegionDraft(ctx){ const rd=M.regionDraw; if(!rd)return;
 
 /* interaction */
 function hitTest(px,py){
-  if(M.layers.embeds) for(const [id,p] of Object.entries(DATA.pins)){ if(typeof p.x!=='number')continue; if(M.snapEmbeds&&_pinSnap[id])continue; /* snapped embeds are decorative on the footing — let the footing take the click */ const pp=pinPos(id,p); const s=S(pp.x,pp.y); if((s.x-px)**2+(s.y-py)**2<=196)return{kind:'pin',id,data:p}; }
+  if(M.layers.embeds){ const ppf=PPF();
+    for(const [id,p] of Object.entries(DATA.pins)){ if(typeof p.x!=='number')continue;
+      if(ppf<LOD.plate&&M.snapEmbeds&&_pinSnap[id])continue;   // snapped embeds are decorative on the footing — let the footing take the click
+      const pp=pinPos(id,p); const s=S(pp.x,pp.y);
+      if(ppf>=LOD.plate&&p.fw>0){
+        // Match what is drawn: rotate the click into the plate's own frame and box-test.
+        const dx=px-s.x, dy=py-s.y, a=-(p.yaw||0), c=Math.cos(a), sn=Math.sin(a);
+        const lx=dx*c-dy*sn, ly=dx*sn+dy*c;
+        const hw=Math.max(3,(p.fw*M.view.s)/2), hh=Math.max(3,(p.fl*M.view.s)/2);
+        if(Math.abs(lx)<=hw+2&&Math.abs(ly)<=hh+2)return{kind:'pin',id,data:p};
+        continue; }
+      if((s.x-px)**2+(s.y-py)**2<=196)return{kind:'pin',id,data:p}; } }
   if(M.layers.rfi){ const w=toWorld(px,py); for(const [id,r] of Object.entries(DATA.rfi)){ for(const reg of rfiRegions(r)){ try{ if(pointInPoly(w.wx,w.wy,reg.map(p=>[p[0]*M.planW,p[1]*M.planH])))return{kind:'rfi',id,data:r}; }catch(_){} } } }
   if(M.layers.markups) for(const [id,m] of Object.entries(DATA.markups)){ if(typeof m.x!=='number')continue; const s=S(m.x*M.planW,m.y*M.planH); if(px>=s.x-6&&px<=s.x+6&&py>=s.y-10&&py<=s.y+2)return{kind:'markup',id,data:m}; }
   if(M.layers.footings) for(let i=M.footings.length-1;i>=0;i--){ const f=M.footings[i]; if(f.del||f.isBeam)continue;

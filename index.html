@@ -876,10 +876,33 @@ const GPAD=80;
    them on the real map by mapping that grid's extent onto the real outer gridlines (cols A↔Z, rows
    W33↔W8); the calib sliders ("Align footings ↔ pins") fine-tune the fit. */
 const EMB_PLAN={x0:0.085,x1:0.945,y0:0.10,y1:0.93};
-/* Rebuild the real grid (world coords + labels) from geo.vlines/hlines. Row labels drop the leading W. */
+/* Rebuild the real grid (world coords + labels + family/rank) from geo.vlines/hlines.
+ *
+ * The `^W` strip is LEGACY-ONLY, and getting that wrong is what made the grid unreadable.
+ * The digitized plan's only row grid is literally labelled W34..W8, so stripping the W
+ * there is right and has always displayed that way. The MODEL carries W34..W8 as a
+ * genuinely separate structure's grid alongside the building's own 33..8 — strip it there
+ * and `W34` renders as `34` immediately next to the real `33`, two different axes wearing
+ * near-identical labels.
+ */
 function applyGrid(){ const ox=(M.ox!=null?M.ox:GEO.fb.x0-GPAD), oy=(M.oy!=null?M.oy:GEO.fb.y0-GPAD);
-  M.gridCols=(GEO.vlines||[]).map(v=>({x:v.x-ox,l:v.l}));
-  M.gridRows=(GEO.hlines||[]).map(v=>({y:v.y-oy,l:String(v.l).replace(/^W/,'')}));
+  const strip=(GEO.source!=='openyap-model');
+  // If /vendor/openyap-model.js failed to load, om is undefined — the map must still draw.
+  const cls=(window.om&&om.gridFamily)?om.gridFamily:(l=>({fam:'main',rank:/\./.test(String(l))?2:1,label:String(l)}));
+  M.gridCols=(GEO.vlines||[]).map(v=>{const c=cls(v.l);return{x:v.x-ox,l:c.label,fam:c.fam,rank:c.rank};}).filter(c=>c.l);
+  M.gridRows=(GEO.hlines||[]).map(v=>{const c=cls(strip?String(v.l).replace(/^W/,''):v.l);return{y:v.y-oy,l:c.label,fam:c.fam,rank:c.rank};}).filter(c=>c.l);
+  /* Per-family extents. These grids are largely DISJOINT — the west grid's rows cover
+     z -944..-190 while the canopy's cover -169..+42 — yet every axis used to draw edge
+     to edge across the whole viewport, laying three foreign grids over the building.
+     A secondary family now only draws across the ground it actually dimensions. */
+  M.gridSpan={};
+  for(const [axis,arr,get] of [['x',M.gridCols,c=>c.x],['y',M.gridRows,c=>c.y]]){
+    for(const c of arr){ const s=(M.gridSpan[c.fam]=M.gridSpan[c.fam]||{});
+      const v=get(c); const k0=axis+'0', k1=axis+'1';
+      s[k0]=Math.min(s[k0]==null?v:s[k0],v); s[k1]=Math.max(s[k1]==null?v:s[k1],v); } }
+  for(const f in M.gridSpan){ const s=M.gridSpan[f];   // pad, and fall back to the full plan on a one-axis family
+    s.x0=(s.x0==null?0:s.x0-60); s.x1=(s.x1==null?M.planW:s.x1+60);
+    s.y0=(s.y0==null?0:s.y0-60); s.y1=(s.y1==null?M.planH:s.y1+60); }
   if(onMap())repaint(); }
 /* EmbedYap normalized pin (px,py)∈[0,1] → world px. Linear map anchored on the shared outer gridlines
    (M.emb, built in buildGeo), with calib applied in normalized space around the center. */
@@ -914,7 +937,28 @@ let _afterUnlock=null;
 function requireRfiEdit(retry){ if(can('rfiEdit'))return true; if(EDIT_LOCKED){ toast('Editing is locked — tap the lock to enable','info'); } else toast('Your role can’t edit RFIs','warn'); return false; }
 const SEQPAL=['#38bdf8','#22d3ee','#a78bfa','#fbbf24','#f97316','#2dd4bf','#0ea5e9','#eab308','#a855f7','#ef4444'];   // aligned to CUP sequence hues; no green (green now = complete)
 const PIN_COL={installed:'#22C55E',todo:'#EF4444',next:'#F59E0B'};
+const SEL_RING='#52E6E0';   // CUP's selection cyan — a ring OUTSIDE the member, never a fatter border
 const INSP_COL={'':'#6b7691',READY:'#F59E0B',PASS:'#22C55E',FAIL:'#EF4444'};
+
+/* LEVEL OF DETAIL, keyed on screen pixels per REAL FOOT.
+ *
+ * CUP gates its detail on multiples of the fit scale (`sc > base*2`), but `base` is a
+ * function of the pane size — the same "2x fit" is 6.1px of footing in a 1200px pane
+ * and 7.3px in a 1560px one. Every threshold here is really the same question, "is
+ * this thing big enough to read yet?", so ask it in the units that actually answer it.
+ *
+ *   ppf   a 6.5' footing   what turns on
+ *   ---   --------------   ------------------------------------------------------
+ *   <1.0      <6px         fill only; primary axes; embeds collapse to count badges
+ *    1.0      6.5px        same-hue outline
+ *    1.6       10px        TRUE IFC outline replaces the bounding box
+ *    2.2       14px        type tags, pour labels, secondary (decimal) grid axes
+ *    2.8       18px        individual embed dots
+ *    3.5       23px        true rotated embed plates; RFI / knife / inspection badges
+ *    6.0       39px        embed marks
+ */
+const PPF=()=>2.43*(M.view.s||1);
+const LOD={stroke:1.0,poly:1.6,tag:2.2,pinSolo:2.8,plate:3.5,mark:6.0};
 const INSP_STAGES=['','READY','PASS','FAIL'], INSP_LABEL={'':'Not started',READY:'Ready for inspection',PASS:'Passed',FAIL:'Failed'};
 
 /* mLevels / mLayers filter the MODEL before it reaches the canvas — a concept the app
@@ -923,7 +967,11 @@ const INSP_STAGES=['','READY','PASS','FAIL'], INSP_LABEL={'':'Not started',READY
    the plan unreadable: LEVEL 250 is an elevated floor sitting over the foundation, and
    columns/walls are vertical members that clutter a pour plan. Foundation + pour-plan
    layers is 890 elements. Persisted, so a super's choice survives a reload. */
+/* gridFams: which of the site's four interleaved grids to draw. Initialised HERE rather
+   than lazily — the prefs listener can fire before the model finishes loading, and it
+   assigns straight into this object. */
 const M={ layers:{footings:true,embeds:true,pours:true,rfi:true,markups:true,grid:true},
+  gridFams:{main:true,west:false,canopy:false,other:false}, cluster:true,
   mLevels:null, mLayers:null, view3d:false,
   view:{tx:0,ty:0,s:1,base:1,init:false}, box:{w:1000,h:700},
   footings:[], byNo:{}, base:null, ox:0, oy:0, planW:0, planH:0, gridCols:[], gridRows:[], emb:null, calib:{dx:0,dy:0,sx:1,sy:1},
@@ -964,7 +1012,13 @@ function buildGeo(){ const geo=GEO; if(!geo||!geo.foot)return; const ox=geo.fb.x
       tag:m?(m.grid||m.mark):'#'+(i+1),
       isBeam:/^GB/i.test(t)};
     if(m){ f.id=m.id; f.grid=m.grid; f.level=m.level; f.layer=m.layer; f.scheduleRef=m.scheduleRef;
-           f.modelCy=m.cy; }   // real modelled volume; recompFoot prefers it over the box formula
+           f.modelCy=m.cy;   // real modelled volume; recompFoot prefers it over the box formula
+           /* The member's TRUE plan outline, centroid-relative, in world px. A bounding
+              box is not the shape: the worst offender here, GB1, occupies 12% of the
+              box drawn for it. Null for the 80% that really are rectangular prisms —
+              there the bbox IS the shape and drawing a poly would cost more for
+              nothing. Legacy geo has no meta at all, so this stays null there too. */
+           f.poly=m.poly||null; f.holes=m.holes||null; }
     recompFoot(f);
     return f;});
   // grade-beam spans: nearest non-beam neighbor left/right/up/down (CUP heuristic), shorter axis wins
@@ -979,10 +1033,22 @@ function buildGeo(){ const geo=GEO; if(!geo||!geo.foot)return; const ox=geo.fb.x
   // Model identity must survive into M.base — this is an explicit field list, so
   // anything omitted here is silently lost by the time the map draws.
   M.base=foot.map(f=>({no:f.no,type:f.type,tag:f.tag,cx:f.cx,cy:f.cy,thk:f.thk,wFt:f.wFt,lFt:f.lFt,isBeam:f.isBeam,beam:f.beam,
-    id:f.id,grid:f.grid,level:f.level,layer:f.layer,scheduleRef:f.scheduleRef,modelCy:f.modelCy})); buildFootings();
+    id:f.id,grid:f.grid,level:f.level,layer:f.layer,scheduleRef:f.scheduleRef,modelCy:f.modelCy,
+    poly:f.poly,holes:f.holes}));
+  /* Site footprint for the underlay — a padded convex hull of the members, which is a
+     far better read of "where the work is" than the rectangular plan extent. Computed
+     here rather than per frame: buildGeo already re-runs on every level/layer change,
+     and this is O(n log n) over ~890 points. */
+  try{ M.siteHull=foot.length>2?convexHull(foot.map(f=>[f.cx,f.cy]),28):null; }catch(_){ M.siteHull=null; }
+  buildFootings();
 }
 function buildFootings(){ if(!M.base)return; const E=DATA.footEdits||{};
   const arr=M.base.map(b=>{const f=Object.assign({},b);const e=E[b.no];if(e){if(e.type!=null)f.type=e.type;if(e.wFt!=null)f.wFt=+e.wFt;if(e.lFt!=null)f.lFt=+e.lFt;if(e.thk!=null)f.thk=+e.thk;if(e.cx!=null)f.cx=+e.cx;if(e.cy!=null)f.cy=+e.cy;f.del=!!e.deleted;
+    /* Resizing or retyping a member invalidates its modelled outline — recompFoot is
+       about to recompute w/h from the new dimensions while the stored poly still
+       describes the old solid. Fall back to the rectangle rather than draw a shape
+       that no longer matches its own size. Moving it is fine: the poly is relative. */
+    if(e.wFt!=null||e.lFt!=null||e.type!=null)f.polyStale=true;
     if(f.isBeam&&b.beam&&(e.cx!=null||e.cy!=null)){const dx=f.cx-b.cx,dy=f.cy-b.cy;f.beam={x1:b.beam.x1+dx,y1:b.beam.y1+dy,x2:b.beam.x2+dx,y2:b.beam.y2+dy,horizontal:b.beam.horizontal};}}recompFoot(f);return f;});
   Object.keys(E).forEach(kk=>{const e=E[kk];if(!e||!e.added)return;const f={no:+kk,type:e.type||'F8',tag:'#'+kk,thk:+e.thk||30,cx:+e.cx||M.planW/2,cy:+e.cy||M.planH/2,wFt:+e.wFt||6,lFt:+e.lFt||6,added:true,del:!!e.deleted,isBeam:false};recompFoot(f);arr.push(f);});
   M.footings=arr;M.byNo={};arr.forEach(f=>M.byNo[f.no]=f);
@@ -1108,8 +1174,10 @@ function renderMap(b){
            rather than replacing it: the canvas keeps its pan/zoom/selection state, and
            toggling back is instant instead of a rebuild. Created lazily on first use. -->
       <div id="pane3d" style="display:none;position:absolute;inset:0;z-index:4;background:#090C11"></div>
+      <!-- No CSS wash here any more: it was pinned to the viewport, so the "lighting"
+           slid over the drawing as you panned. drawUnderlay() paints the same gradient
+           on the canvas, anchored to the plan. -->
       <div id="canvaswrap" style="flex:1;position:relative;overflow:hidden;background:#090C11">
-        <div style="position:absolute;inset:0;background:radial-gradient(ellipse 58% 56% at 50% 46%,rgba(74,100,140,.22),rgba(44,60,86,.07) 46%,transparent 72%);pointer-events:none"></div>
         <canvas id="mapcanvas" style="position:absolute;inset:0;cursor:grab;touch-action:none;overscroll-behavior:none"></canvas>
         <div style="position:absolute;top:30px;right:18px;display:flex;flex-direction:column;align-items:center;gap:2px;color:#5B636F;pointer-events:none"><span class="ms" style="font-size:18px">navigation</span><span class="mono" style="font-size:9px">N</span></div>
         <div id="maptools" style="position:absolute;top:14px;right:14px;display:flex;flex-direction:column;gap:6px">
@@ -1122,7 +1190,7 @@ function renderMap(b){
           ${canView('markupEdit')?`<button id="noteBtn" class="ghostbtn" style="width:36px;height:34px;justify-content:center;padding:0" onclick="toggleNote()"><span class="ms" style="font-size:18px">sticky_note_2</span></button>`:''}
           ${canView('mapCalib')?`<button id="calibBtn" class="ghostbtn" style="width:36px;height:34px;justify-content:center;padding:0" onclick="toggleCalib()"><span class="ms" style="font-size:18px">tune</span></button>`:''}
         </div>
-        <div id="layerpanel" style="position:absolute;bottom:16px;left:16px;z-index:4;background:rgba(16,20,26,.85);backdrop-filter:blur(20px);border:1px solid rgba(255,255,255,.1);border-radius:13px;padding:13px;width:208px;box-shadow:0 18px 44px rgba(0,0,0,.5)"></div>
+        <div id="layerpanel" style="position:absolute;bottom:16px;left:16px;z-index:4;background:rgba(13,17,23,.94);border:1px solid rgba(255,255,255,.1);border-radius:13px;padding:13px;width:208px;box-shadow:0 18px 44px rgba(0,0,0,.5)"></div>
         <div id="hovcard"></div>
         <div id="floatcard"></div>
         <div id="calibpanel"></div>
@@ -1253,7 +1321,7 @@ function startRegionDraw(id){ if(!requireRfiEdit(()=>startRegionDraw(id)))return
 window.startRegionDraw=startRegionDraw;
 function renderRegionBar(){ let bar=document.getElementById('regionBar'); if(!bar){ bar=document.createElement('div'); bar.id='regionBar'; document.body.appendChild(bar); }
   const n=M.regionDraw?M.regionDraw.pts.length:0;
-  bar.style.cssText='position:fixed;left:50%;bottom:26px;transform:translateX(-50%);z-index:60;display:flex;gap:9px;align-items:center;background:rgba(16,20,26,.97);backdrop-filter:blur(10px);border:1px solid '+hexA(RFI_CYAN,.45)+';border-radius:13px;padding:9px 13px;box-shadow:0 18px 44px rgba(0,0,0,.55)';
+  bar.style.cssText='position:fixed;left:50%;bottom:26px;transform:translateX(-50%);z-index:60;display:flex;gap:9px;align-items:center;background:rgba(13,17,23,.94);border:1px solid '+hexA(RFI_CYAN,.45)+';border-radius:13px;padding:9px 13px;box-shadow:0 18px 44px rgba(0,0,0,.55)';
   bar.innerHTML=`<span class="ms" style="color:${RFI_CYAN};font-size:18px">gesture</span><span style="font-size:12px;color:#C7CDD6">Location for <b style="color:${RFI_CYAN}">${esc(M.regionDraw?M.regionDraw.num:'')}</b> · <b>click to drop points</b> (2 = box, 3+ = polygon) · <span id="regionPtCount">${n}</span> pts</span>
     <button class="ghostbtn" style="padding:5px 9px;font-size:11px" onclick="undoRegionPoint()"><span class="ms" style="font-size:14px">undo</span>Undo</button>
     <button class="btn" style="padding:6px 11px" onclick="cancelRegionDraw()">Cancel</button>
@@ -1356,7 +1424,10 @@ function fitMap(){ M.userView=false; const m=46;
   _fitTries=0;
   const s=Math.max(0.02,Math.min((W-2*m)/M.planW,(H-2*m)/M.planH));
   M.view.base=s; M.view.s=s; M.view.tx=(W-M.planW*s)/2; M.view.ty=(H-M.planH*s)/2; M.view.init=true; repaint(); }
-const clampS=s=>Math.max((M.view.base||0.02)*0.5,Math.min((M.view.base||1)*16,s));
+/* 40x, not 16x. The old ceiling put ~7 screen px on a real foot, which is barely into
+   the tier where embed plates and marks become drawable at all — the top of the LOD
+   ladder was unreachable. At 40x a footing is ~120px and a 16" plate is ~25px. */
+const clampS=s=>Math.max((M.view.base||0.02)*0.5,Math.min((M.view.base||1)*40,s));
 function zoomAt(px,py,f){ M.userView=true; const ns=clampS(M.view.s*f),k=ns/M.view.s; M.view.s=ns;M.view.tx=px-(px-M.view.tx)*k;M.view.ty=py-(py-M.view.ty)*k; repaint(); }
 function toggleNote(){ M.tool=M.tool==='note'?'pan':'note'; const b=document.getElementById('noteBtn'); if(b)b.style.background=M.tool==='note'?'rgba(139,92,246,.22)':''; if(_cv)_cv.style.cursor=M.tool==='note'?'crosshair':'grab'; }
 window.setColorMode=setColorMode; window.setSeq=setSeq; window.toggleLayer=toggleLayer; window.hovPour=hovPour; window.isoPour=isoPour; window.zoomBtn=zoomBtn; window.fitMap=fitMap; window.toggleNote=toggleNote;
@@ -1370,14 +1441,14 @@ function toggleDock(){ M.dockOpen=!M.dockOpen; renderBody(); }
 window.setScrollMode=setScrollMode; window.toggleDock=toggleDock;
 function showPourTip(p,px,py){ const host=document.getElementById('hovcard'); if(!host)return; const c=POURCOL[p.status]||'#566072';
   const left=Math.min(px+14,M.box.w-210),top=Math.min(py+14,M.box.h-80);
-  host.innerHTML=`<div style="position:absolute;left:${left}px;top:${top}px;z-index:8;background:rgba(16,20,26,.95);backdrop-filter:blur(18px);border:1px solid rgba(255,255,255,.12);border-radius:11px;padding:10px 12px;box-shadow:0 14px 40px rgba(0,0,0,.6);pointer-events:none;animation:oyFade .12s ease;max-width:210px">
+  host.innerHTML=`<div style="position:absolute;left:${left}px;top:${top}px;z-index:8;background:rgba(13,17,23,.94);border:1px solid rgba(255,255,255,.12);border-radius:11px;padding:10px 12px;box-shadow:0 14px 40px rgba(0,0,0,.6);pointer-events:none;animation:oyFade .12s ease;max-width:210px">
     <div style="display:flex;align-items:center;gap:7px"><span style="width:8px;height:8px;border-radius:2px;background:${c};box-shadow:0 0 8px ${c}"></span><span style="font-size:12.5px;font-weight:650">${esc(p.name)}</span></div>
     <div style="font-size:10.5px;color:#8A92A0;margin-top:4px">${POURLBL[p.status]||p.status}${p.sequence?' · Seq '+p.sequence:''}${p.cy?' · '+p.cy+' CY':''}</div></div>`; }
 
 function toggleCalib(){ M.calibMode=!M.calibMode; const btn=document.getElementById('calibBtn'); if(btn)btn.style.background=M.calibMode?'rgba(139,92,246,.22)':'';
   const p=document.getElementById('calibpanel'); if(!M.calibMode){p.innerHTML='';return;}
   const row=(k,l,mn,mx)=>`<div style="display:flex;align-items:center;gap:9px;margin:5px 0;font-size:12px"><label style="width:70px;color:#7A8290">${l}</label><input type="range" min="${mn}" max="${mx}" step="0.002" value="${M.calib[k]}" oninput="setCalib('${k}',this.value)" style="flex:1"><span class="mono" id="cv_${k}" style="width:46px;text-align:right;font-size:11px">${(+M.calib[k]).toFixed(3)}</span></div>`;
-  p.style.cssText='position:absolute;bottom:16px;left:50%;transform:translateX(-50%);z-index:6;width:380px;max-width:90%;background:rgba(16,20,26,.92);backdrop-filter:blur(20px);border:1px solid rgba(255,255,255,.1);border-radius:13px;padding:14px 16px;box-shadow:0 18px 44px rgba(0,0,0,.5)';
+  p.style.cssText='position:absolute;bottom:16px;left:50%;transform:translateX(-50%);z-index:6;width:380px;max-width:90%;background:rgba(16,20,26,.92);border:1px solid rgba(255,255,255,.1);border-radius:13px;padding:14px 16px;box-shadow:0 18px 44px rgba(0,0,0,.5)';
   p.innerHTML=`<div style="font-size:12px;font-weight:650;margin-bottom:6px">Align footings ↔ pins</div>${row('dx','Offset X',-0.1,0.1)}${row('dy','Offset Y',-0.1,0.1)}${row('sx','Scale X',0.9,1.1)}${row('sy','Scale Y',0.9,1.1)}<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:6px"><button class="btn" onclick="resetCalib()">Reset</button><button class="btn primary grad" onclick="saveCalib()">Save</button></div>`;
 }
 function setCalib(k,v){ M.calib[k]=+v; document.getElementById('cv_'+k).textContent=(+v).toFixed(3); buildPinSnap(); repaint(); }
@@ -1395,63 +1466,142 @@ function rr(ctx,x,y,w,h,r){ r=Math.min(r,w/2,h/2); ctx.moveTo(x+r,y);ctx.arcTo(x
 function draw(){ if(!_cv||!_ctx)return; const dpr=Math.min(window.devicePixelRatio||1,2),W=M.box.w,H=M.box.h;
   if(_cv.width!==Math.round(W*dpr))_cv.width=Math.round(W*dpr); if(_cv.height!==Math.round(H*dpr))_cv.height=Math.round(H*dpr);
   const ctx=_ctx; ctx.setTransform(dpr,0,0,dpr,0,0); ctx.clearRect(0,0,W,H);
+  drawUnderlay(ctx);
   if(M.layers.grid) drawGrid(ctx);
   if(M.layers.pours) drawPours(ctx);
   if(M.layers.footings) drawFootings(ctx);
   if(M.layers.embeds) drawPins(ctx);
+  if(M.layers.pours) drawPourLabel(ctx);
   if(M.layers.markups) drawMarkups(ctx);
   if(M.layers.rfi) drawRFIs(ctx);
   if(M.regionDraw) drawRegionDraft(ctx);
   if(M.flash){ const s=S(M.flash.wx,M.flash.wy),p=M.flash.n/26,rad=10+p*40; ctx.save();ctx.beginPath();ctx.arc(s.x,s.y,rad,0,6.2832);ctx.strokeStyle=hexA('#FFFFFF',Math.max(0,0.9*(1-p)));ctx.lineWidth=3;ctx.stroke();ctx.restore(); }   // search "locate" pulse
 }
+/* Ground for the drawing: a soft radial wash plus a tint over the site footprint, so
+   the plan sits on something instead of floating on flat black.
+   Drawn LIVE in screen space, deliberately. CUP rasterises this once into a
+   planW x planH offscreen bitmap, but this plan is 4461 x 3143 world px — a 14 MP,
+   ~56MB canvas that would have to be thrown away and rebuilt every time the level or
+   layer filter changes the extent. Two fills a frame is the cheaper trade, and it
+   pans with the drawing rather than being pinned to the viewport. */
+function drawUnderlay(ctx){ const W=M.box.w,H=M.box.h;
+  const c=S(M.planW*0.42,M.planH*0.36), R=Math.max(1,Math.max(M.planW,M.planH)*0.8*M.view.s);
+  const g=ctx.createRadialGradient(c.x,c.y,0,c.x,c.y,R);
+  g.addColorStop(0,'#19222F'); g.addColorStop(0.55,'#121925'); g.addColorStop(1,'#0C111A');
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+  const h=M.siteHull; if(!h||h.length<3)return;
+  ctx.beginPath(); h.forEach((p,i)=>{const s=S(p[0],p[1]); i?ctx.lineTo(s.x,s.y):ctx.moveTo(s.x,s.y);});
+  ctx.closePath(); ctx.fillStyle='rgba(30,58,107,.10)'; ctx.fill();   // no outline — a hint, not a boundary
+}
 // CUP-style: the REAL digitized gridlines (M.gridCols/M.gridRows, world coords) as dashed lines spanning
 // the viewport, with constant-size label chips (column letters along top, row numbers along left).
+const GRID_TINT={main:'rgba(150,170,205,.4)',west:'rgba(130,180,150,.42)',canopy:'rgba(180,150,195,.42)',other:'rgba(200,165,120,.42)'};
 function drawGrid(ctx){ const cols=M.gridCols||[], rows=M.gridRows||[]; if(!cols.length&&!rows.length)return;
   const s=M.view.s||1, vx0=-M.view.tx/s, vy0=-M.view.ty/s, vx1=vx0+M.box.w/s, vy1=vy0+M.box.h/s;
-  ctx.lineWidth=1; ctx.strokeStyle='rgba(154,176,214,.26)'; ctx.setLineDash([6,5]);
-  cols.forEach(c=>{ if(c.x<vx0-4||c.x>vx1+4)return; const a=S(c.x,vy0),b=S(c.x,vy1); ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke(); });
-  rows.forEach(c=>{ if(c.y<vy0-4||c.y>vy1+4)return; const a=S(vx0,c.y),b=S(vx1,c.y); ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke(); });
+  const fams=M.gridFams||{main:1}, span=M.gridSpan||{}, ppf=PPF(), fine=ppf>=LOD.tag;
+  const on=c=>fams[c.fam]&&(c.rank<2||fine);   // decimals are noise until the plan is big enough to need them
+  /* `main` is the reference frame and spans the viewport. A secondary family is clipped
+     to its own extent so it stops drawing a foreign grid across the building. */
+  const clip=(c,lo,hi,k0,k1)=>{ if(c.fam==='main')return[lo,hi]; const sp=span[c.fam];
+    return sp?[Math.max(lo,sp[k0]),Math.min(hi,sp[k1])]:[lo,hi]; };
+  ctx.lineWidth=1; ctx.setLineDash([6,5]);
+  for(const c of cols){ if(!on(c)||c.x<vx0-4||c.x>vx1+4)continue;
+    const [y0,y1]=clip(c,vy0,vy1,'y0','y1'); if(y1<=y0)continue;
+    ctx.strokeStyle=c.rank<2?'rgba(154,176,214,.26)':'rgba(154,176,214,.13)';
+    const a=S(c.x,y0),b=S(c.x,y1); ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke(); }
+  for(const c of rows){ if(!on(c)||c.y<vy0-4||c.y>vy1+4)continue;
+    const [x0,x1]=clip(c,vx0,vx1,'x0','x1'); if(x1<=x0)continue;
+    ctx.strokeStyle=c.rank<2?'rgba(154,176,214,.26)':'rgba(154,176,214,.13)';
+    const a=S(x0,c.y),b=S(x1,c.y); ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke(); }
   ctx.setLineDash([]);
+  /* Bubble placement is RANK-AWARE, in two passes. The old single greedy left-to-right
+     pass kept whichever axis came first in the array, so `C.2` claimed the slot and `D`
+     — a primary axis someone actually dimensions from — got culled. Primaries are placed
+     first and unconditionally; decimals only fill what is left. */
   ctx.font="600 11px 'JetBrains Mono',monospace"; ctx.textBaseline='middle'; ctx.textAlign='center';
-  let lastX=-99; cols.forEach(c=>{ const sx=S(c.x,0).x; if(sx<22||sx>M.box.w-8||sx-lastX<17)return; lastX=sx;
-    ctx.fillStyle='rgba(9,12,20,.92)';ctx.beginPath();ctx.arc(sx,15,9,0,7);ctx.fill();ctx.strokeStyle='rgba(150,170,205,.4)';ctx.lineWidth=1;ctx.stroke();
-    ctx.fillStyle='rgba(205,218,238,.92)';ctx.fillText(c.l,sx,15); });
-  let lastY=-99; rows.forEach(c=>{ const sy=S(0,c.y).y; if(sy<26||sy>M.box.h-8||sy-lastY<17)return; lastY=sy;
-    ctx.fillStyle='rgba(9,12,20,.92)';ctx.beginPath();ctx.arc(11,sy,9,0,7);ctx.fill();ctx.strokeStyle='rgba(150,170,205,.4)';ctx.lineWidth=1;ctx.stroke();
-    ctx.fillStyle='rgba(205,218,238,.92)';ctx.fillText(c.l,11,sy); });
+  const place=(items,pos,lo,hi)=>{ const taken=[], out=[];
+    for(const pass of [1,2]) for(const c of items){ if(c.rank!==pass||!on(c))continue;
+      const p=pos(c); if(p<lo||p>hi)continue;
+      let clash=false; for(const t of taken){ if(Math.abs(t-p)<17){clash=true;break;} }
+      if(clash)continue; taken.push(p); out.push({p,c}); }
+    return out; };
+  const bubble=(x,y,c)=>{ ctx.fillStyle='rgba(9,12,20,.92)';ctx.beginPath();ctx.arc(x,y,9,0,7);ctx.fill();
+    ctx.strokeStyle=GRID_TINT[c.fam]||GRID_TINT.main;ctx.lineWidth=1;ctx.stroke();
+    ctx.fillStyle=c.rank<2?'rgba(205,218,238,.92)':'rgba(205,218,238,.6)';ctx.fillText(c.l,x,y); };
+  for(const {p,c} of place(cols,c=>S(c.x,0).x,22,M.box.w-8)) bubble(p,15,c);
+  for(const {p,c} of place(rows,c=>S(0,c.y).y,26,M.box.h-8)) bubble(11,p,c);
   ctx.textAlign='left'; ctx.textBaseline='alphabetic';
 }
+/* Trace a member's true plan outline (centroid-relative world px) into the current path,
+   holes included. Wound as one evenodd path so the voids read as voids. */
+function tracePoly(ctx,f){ const s=(px,py)=>S(f.cx+px,f.cy+py);
+  ctx.beginPath();
+  f.poly.forEach((q,i)=>{const t=s(q[0],q[1]); i?ctx.lineTo(t.x,t.y):ctx.moveTo(t.x,t.y);}); ctx.closePath();
+  if(f.holes) for(const h of f.holes){ h.forEach((q,i)=>{const t=s(q[0],q[1]); i?ctx.lineTo(t.x,t.y):ctx.moveTo(t.x,t.y);}); ctx.closePath(); }
+}
 function drawFootings(ctx){ const isoOn=!!M.selPour, W=M.box.w, H=M.box.h;
+  const ppf=PPF();
+  /* Opacity rides the zoom: pulled back, ~890 members at 0.4 read as one soft mass — a
+     plan — and up close they resolve into distinct objects at 0.95. This is what
+     replaces the per-member shadowBlur that used to supply the "glow", which cost a
+     full-canvas blur pass 890 times a frame to make the drawing LESS legible. */
+  const footAlpha=Math.max(0.4,Math.min(0.95,((M.view.s/(M.view.base||1))-0.4)/1.2));
+  const tags=[];
   for(const f of M.footings){ if(f.del)continue; const pid=DATA.footingPours[f.no];
     const p=pid&&_poursCache[pid]?_poursCache[pid]:null, seq=p?String(p.sequence):'';   // single pourOf
     const visible=M.seqFilter==='ALL'||('Seq '+seq)===M.seqFilter||(M.seqFilter==='Seq CUP'&&seq.toUpperCase()==='CUP');
     const done=footDone(f);   // per-footing complete (shared CUP status) — wins over pour/type color
     const col=done?'#34d399':(M.colorMode==='sequence'?(p&&p.sequence?SEQPAL[(isNaN(parseInt(p.sequence))?0:parseInt(p.sequence))%SEQPAL.length]:'#5b6b86'):(p?POURCOL[p.status]||'#5b6b86':TYPECOL(f.type)));
     const dim=isoOn&&M.selPour!==pid; const hot=M.hovPour===pid||(M.hovFoot&&M.hovFoot===f.no);
-    const alpha=(!visible?0.05:dim?0.16:1)*srchA('foot',f.no);
-    if(f.isBeam&&f.beam){ const p1=S(f.beam.x1,f.beam.y1),p2=S(f.beam.x2,f.beam.y2);
+    const sel=M.sel&&M.sel.kind==='foot'&&M.sel.id===f.no;
+    /* Filtered-out members GHOST rather than vanish. At 0.05 they were effectively gone,
+       which loses the context that makes a sequence filter readable in the first place. */
+    let a=footAlpha; if(sel)a=Math.max(a,0.97); if(done)a=Math.max(a,0.95); if(hot)a=Math.max(a,0.97);
+    if(!visible||dim)a*=0.12;
+    a*=srchA('foot',f.no);
+    const usePoly=f.poly&&!f.polyStale&&ppf>=LOD.poly;
+    const s=S(f.cx,f.cy);
+
+    if(f.isBeam&&f.beam&&!usePoly){   // the span heuristic, until the real outline is worth drawing
+      const p1=S(f.beam.x1,f.beam.y1),p2=S(f.beam.x2,f.beam.y2);
       if(Math.max(p1.x,p2.x)<-30||Math.max(p1.y,p2.y)<-30||Math.min(p1.x,p2.x)>W+30||Math.min(p1.y,p2.y)>H+30)continue;
-      ctx.globalAlpha=alpha*(done?0.9:0.6);ctx.strokeStyle=done?'#10b981':'rgba(120,140,170,.5)';ctx.lineWidth=Math.max(1.4,(f.w*0.5)*M.view.s);ctx.lineCap='round';ctx.beginPath();ctx.moveTo(p1.x,p1.y);ctx.lineTo(p2.x,p2.y);ctx.stroke();ctx.globalAlpha=1;continue; }
-    /* True size first, then a floor. The floor used to be 2px of HALF-width, so a
-       3'-6" footing zoomed to plan scale drew 4px wide plus a 1px stroke on each
-       side — roughly 6px for something that is really under a pixel. Across ~890
-       members that is what turns a plan into a grey mass. Below the legibility
-       threshold a member now draws as a plain dot: no stroke, no shadow, no
-       rounding, which is both honest about the scale and much cheaper. */
-    const s=S(f.cx,f.cy),tw=(f.w/2)*M.view.s,th=(f.h/2)*M.view.s;
-    const tiny=tw<2||th<2;
-    const hw=Math.max(tiny?1:2,tw),hh=Math.max(tiny?1:2,th);
+      ctx.globalAlpha=a;ctx.strokeStyle=hexA(done?'#10b981':col,.62);ctx.lineWidth=Math.max(1.4,(f.w*0.5)*M.view.s);ctx.lineCap='round';ctx.beginPath();ctx.moveTo(p1.x,p1.y);ctx.lineTo(p2.x,p2.y);ctx.stroke();ctx.globalAlpha=1;continue; }
+
+    const hw=Math.max(1,(f.w/2)*M.view.s),hh=Math.max(1,(f.h/2)*M.view.s);
     if(s.x+hw<-30||s.y+hh<-30||s.x-hw>W+30||s.y-hh>H+30)continue;
-    ctx.globalAlpha=alpha; const sel=M.sel&&M.sel.kind==='foot'&&M.sel.id===f.no;
-    ctx.fillStyle=hexA(col,hot?0.95:(done?0.9:(pid?0.7:0.46)));
-    if(tiny&&!sel&&!hot){ ctx.fillRect(s.x-hw,s.y-hh,hw*2,hh*2); ctx.globalAlpha=1; continue; }
-    ctx.strokeStyle=sel?'#fff':(done?'#10b981':hexA(col,hot?1:0.66)); ctx.lineWidth=sel?2:(done?1.4:1);
-    if(M.hovFoot===f.no||done){ctx.shadowColor=hexA(done?'#34d399':col,.95);ctx.shadowBlur=done?8:9;} ctx.beginPath();rr(ctx,s.x-hw,s.y-hh,hw*2,hh*2,1.5);ctx.fill();ctx.shadowBlur=0;ctx.stroke();
-    if(done && Math.min(hw,hh)>=10){ const r=Math.min(hw,hh)*0.55; ctx.strokeStyle='rgba(255,255,255,.72)'; ctx.lineWidth=Math.max(1,r*0.2); ctx.lineCap='round'; ctx.lineJoin='round'; ctx.beginPath(); ctx.moveTo(s.x-r*0.5,s.y+r*0.02); ctx.lineTo(s.x-r*0.13,s.y+r*0.4); ctx.lineTo(s.x+r*0.54,s.y-r*0.42); ctx.stroke(); }   // subtle ✓, only when zoomed in on a footing
-    if(M.layers.rfi&&_footRFI[f.no]){ ctx.strokeStyle=RFI_CYAN;ctx.lineWidth=2;ctx.beginPath();rr(ctx,s.x-hw,s.y-hh,hw*2,hh*2,1.5);ctx.stroke();   // RFI indicator = cyan outline + a constant-size corner badge (clearer than a faint tint, esp. for a whole family)
-      const mx=s.x-hw,my=s.y-hh; ctx.beginPath();ctx.arc(mx,my,5,0,6.2832);ctx.fillStyle=RFI_CYAN;ctx.fill();ctx.lineWidth=1.5;ctx.strokeStyle='#0B0E13';ctx.stroke(); ctx.fillStyle='#06202a';ctx.font='700 7px Inter,system-ui,sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText('?',mx,my+0.5);ctx.textAlign='left';ctx.textBaseline='alphabetic'; }
-    const ins=DATA.inspections['foot_'+f.no]; if(ins&&ins.status){ctx.fillStyle=INSP_COL[ins.status]||'#888';ctx.beginPath();ctx.arc(s.x+hw,s.y-hh,3,0,6.2832);ctx.fill();}
+    ctx.globalAlpha=a;
+    /* Fill and stroke share a hue. An outline in a contrasting colour reads as a UI
+       widget; the same colour at full opacity over a 0.62 fill reads as a solid object.
+       And it is strokeRECT, not a rounded rect — real footings have corners. */
+    ctx.fillStyle=hexA(col,done?0.92:0.62);
+    if(usePoly){ tracePoly(ctx,f); ctx.fill('evenodd');
+      if(ppf>=LOD.stroke){ ctx.globalAlpha=(!visible||dim)?0.18:1; ctx.lineWidth=sel?1.6:0.9; ctx.strokeStyle=done?'#10b981':col; ctx.stroke(); } }
+    else { ctx.fillRect(s.x-hw,s.y-hh,hw*2,hh*2);
+      if(ppf>=LOD.stroke){ ctx.globalAlpha=(!visible||dim)?0.18:1; ctx.lineWidth=sel?1.6:0.9; ctx.strokeStyle=done?'#10b981':col; ctx.strokeRect(s.x-hw,s.y-hh,hw*2,hh*2); } }
+    if(sel){ ctx.globalAlpha=1; ctx.lineWidth=2.4; ctx.strokeStyle=SEL_RING; ctx.strokeRect(s.x-hw-2,s.y-hh-2,hw*2+4,hh*2+4); }   // a ring AROUND it, so selection never changes the member's own size
+
+    /* Constant-size badges only once the member is bigger than the badge. A 5px RFI dot
+       on a footing drawn 3px wide annotates nothing — it just adds a second dot. */
+    if(ppf>=LOD.plate){
+      ctx.globalAlpha=a;
+      if(done&&Math.min(hw,hh)>=10){ const r=Math.min(hw,hh)*0.55; ctx.strokeStyle='rgba(255,255,255,.72)'; ctx.lineWidth=Math.max(1,r*0.2); ctx.lineCap='round'; ctx.lineJoin='round'; ctx.beginPath(); ctx.moveTo(s.x-r*0.5,s.y+r*0.02); ctx.lineTo(s.x-r*0.13,s.y+r*0.4); ctx.lineTo(s.x+r*0.54,s.y-r*0.42); ctx.stroke(); }
+      if(M.layers.rfi&&_footRFI[f.no]){ const mx=s.x-hw,my=s.y-hh; ctx.beginPath();ctx.arc(mx,my,5,0,6.2832);ctx.fillStyle=RFI_CYAN;ctx.fill();ctx.lineWidth=1.5;ctx.strokeStyle='#0B0E13';ctx.stroke(); ctx.fillStyle='#06202a';ctx.font='700 7px Inter,system-ui,sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText('?',mx,my+0.5);ctx.textAlign='left';ctx.textBaseline='alphabetic'; }
+      const ins=DATA.inspections['foot_'+f.no]; if(ins&&ins.status){ctx.fillStyle=INSP_COL[ins.status]||'#888';ctx.beginPath();ctx.arc(s.x+hw,s.y-hh,3,0,6.2832);ctx.fill();}
+    }
+    else if(M.layers.rfi&&_footRFI[f.no]){   // zoomed out, an RFI is just a cyan edge
+      ctx.globalAlpha=a; ctx.strokeStyle=RFI_CYAN; ctx.lineWidth=1.5;
+      if(usePoly){tracePoly(ctx,f);ctx.stroke();} else ctx.strokeRect(s.x-hw,s.y-hh,hw*2,hh*2); }
+
+    if(ppf>=LOD.tag&&f.type&&Math.min(hw,hh)>=7) tags.push({s,type:f.type,done,a});
     ctx.globalAlpha=1; }
+
+  // Text last, in one batch, so the font/alignment state is set once rather than per member.
+  if(tags.length){ ctx.textAlign='center'; ctx.textBaseline='middle';
+    for(const t of tags){ ctx.globalAlpha=t.a;
+      if(t.done){ ctx.font='800 11px Inter,system-ui,sans-serif'; ctx.fillStyle='#04291a'; }   // inverted on the green — the only place dark-on-light reads better
+      else { ctx.font="600 9px 'JetBrains Mono',monospace"; ctx.fillStyle='rgba(245,250,255,.92)'; }
+      ctx.fillText(t.done?'✓ '+t.type:t.type,t.s.x,t.s.y); }
+    ctx.globalAlpha=1; ctx.textAlign='left'; ctx.textBaseline='alphabetic'; }
 }
 function pinState(p){ if(p.installed)return'installed'; if(p.nextPour)return'next'; return'todo'; }
 let _hasUrgent=false;
@@ -1481,6 +1631,25 @@ function drawPours(ctx){ const W=M.box.w,H=M.box.h; for(const p of Object.values
   if(maxx<-20||maxy<-20||minx>W+20||miny>H+20)continue;
   ctx.beginPath();sp.forEach((s,i)=>{i?ctx.lineTo(s.x,s.y):ctx.moveTo(s.x,s.y);});ctx.closePath();
   const sel=M.selPour===p.id||M.hovPour===p.id; ctx.fillStyle=hexA(c,sel?.16:.06);ctx.fill();ctx.strokeStyle=hexA(c,sel?.95:.5);ctx.lineWidth=sel?2:1.3;ctx.setLineDash(p.status==='COMPLETE'?[]:[9,7]);ctx.stroke();ctx.setLineDash([]); ctx.globalAlpha=1; } }
+/* One label, for the pour you actually care about.
+   Deliberately not "a label on every pour": at fit zoom that is a dozen overlapping
+   pills over the drawing, which is the clutter this pass exists to remove. Drawn after
+   the footings — pours paint underneath them, so a label emitted inside drawPours()
+   would be buried by its own members. */
+function drawPourLabel(ctx){ const pid=M.selPour||(M.sel&&M.sel.kind==='pour'&&M.sel.id); if(!pid)return;
+  const p=_poursCache[pid]; if(!p||PPF()<LOD.tag)return;
+  const hull=poolHull(pid); if(!hull||!hull.length)return;
+  let cx=0,top=1e9; const sp=hull.map(q=>S(q[0],q[1]));
+  sp.forEach(s=>{cx+=s.x; if(s.y<top)top=s.y;}); cx/=sp.length;
+  if(top<-40||top>M.box.h+40||cx<-200||cx>M.box.w+200)return;
+  const mem=M.footings.filter(f=>!f.del&&DATA.footingPours[f.no]===pid);
+  const cy=Math.round(mem.reduce((s,f)=>s+(f.cyv||0),0));
+  const label=(p.name||'Pour')+'  ·  '+cy.toLocaleString()+' CY';
+  const col=POURCOL[p.status]||'#566072';
+  ctx.font="700 11px 'JetBrains Mono',monospace"; const tw=ctx.measureText(label).width;
+  ctx.fillStyle=hexA(col,.96); ctx.beginPath(); rr(ctx,cx-tw/2-8,top-24,tw+16,20,5); ctx.fill();
+  ctx.fillStyle='#08090f'; ctx.textAlign='center'; ctx.textBaseline='middle';   // near-black on a saturated pill: contrast without a shadow
+  ctx.fillText(label,cx,top-13.5); ctx.textAlign='left'; ctx.textBaseline='alphabetic'; }
 function drawMarkups(ctx){ for(const [id,m] of Object.entries(DATA.markups)){ if(typeof m.x!=='number')continue; const s=S(m.x*M.planW,m.y*M.planH);
   if(s.x<-40||s.y<-40||s.x>M.box.w+40||s.y>M.box.h+40)continue;
   ctx.fillStyle='#F59E0B';ctx.beginPath();ctx.moveTo(s.x,s.y-9);ctx.lineTo(s.x+5,s.y-3);ctx.lineTo(s.x+5,s.y);ctx.lineTo(s.x-5,s.y);ctx.lineTo(s.x-5,s.y-3);ctx.closePath();ctx.fill();
@@ -1515,7 +1684,16 @@ function hitTest(px,py){
   if(M.layers.embeds) for(const [id,p] of Object.entries(DATA.pins)){ if(typeof p.x!=='number')continue; if(M.snapEmbeds&&_pinSnap[id])continue; /* snapped embeds are decorative on the footing — let the footing take the click */ const pp=pinPos(id,p); const s=S(pp.x,pp.y); if((s.x-px)**2+(s.y-py)**2<=196)return{kind:'pin',id,data:p}; }
   if(M.layers.rfi){ const w=toWorld(px,py); for(const [id,r] of Object.entries(DATA.rfi)){ for(const reg of rfiRegions(r)){ try{ if(pointInPoly(w.wx,w.wy,reg.map(p=>[p[0]*M.planW,p[1]*M.planH])))return{kind:'rfi',id,data:r}; }catch(_){} } } }
   if(M.layers.markups) for(const [id,m] of Object.entries(DATA.markups)){ if(typeof m.x!=='number')continue; const s=S(m.x*M.planW,m.y*M.planH); if(px>=s.x-6&&px<=s.x+6&&py>=s.y-10&&py<=s.y+2)return{kind:'markup',id,data:m}; }
-  if(M.layers.footings) for(let i=M.footings.length-1;i>=0;i--){ const f=M.footings[i]; if(f.del||f.isBeam)continue; const s=S(f.cx,f.cy),hw=Math.max(3,(f.w/2)*M.view.s),hh=Math.max(3,(f.h/2)*M.view.s); if(px>=s.x-hw-2&&px<=s.x+hw+2&&py>=s.y-hh-2&&py<=s.y+hh+2)return{kind:'foot',id:f.no,data:f}; }
+  if(M.layers.footings) for(let i=M.footings.length-1;i>=0;i--){ const f=M.footings[i]; if(f.del||f.isBeam)continue;
+    const s=S(f.cx,f.cy),hw=Math.max(3,(f.w/2)*M.view.s),hh=Math.max(3,(f.h/2)*M.view.s);
+    if(!(px>=s.x-hw-2&&px<=s.x+hw+2&&py>=s.y-hh-2&&py<=s.y+hh+2))continue;   // cheap reject; the box is always a superset of the outline
+    /* Refine against the real outline once we have one, so the notch of an L-shaped mat
+       falls through to whatever is actually under the cursor there. Only when the
+       outline is being DRAWN — clicking a shape you cannot see is worse than a loose box. */
+    if(f.poly&&!f.polyStale&&PPF()>=LOD.poly){ const w=toWorld(px,py), rx=w.wx-f.cx, ry=w.wy-f.cy;
+      if(!pointInPoly(rx,ry,f.poly))continue;
+      if(f.holes&&f.holes.some(h=>pointInPoly(rx,ry,h)))continue; }
+    return{kind:'foot',id:f.no,data:f}; }
   if(M.layers.pours){ const w=toWorld(px,py); for(const p of Object.values(_poursCache)){ const hull=poolHull(p.id); if(hull&&hull.length>=3&&pointInPoly(w.wx,w.wy,hull))return{kind:'pour',id:p.id,data:p}; } }
   return null;
 }
@@ -1574,7 +1752,7 @@ function wireMap(){ const el=_cv; const _tp=new Map();   // active touch pointer
 }
 function showHovCard(f,px,py){ const p=pourOf(f),col=footColor(f); const host=document.getElementById('hovcard'); if(!host)return;
   const left=Math.min(px+14,M.box.w-220),top=Math.min(py+14,M.box.h-150);
-  host.innerHTML=`<div style="position:absolute;left:${left}px;top:${top}px;z-index:8;width:204px;background:rgba(16,20,26,.95);backdrop-filter:blur(18px);border:1px solid rgba(255,255,255,.12);border-radius:12px;padding:13px;box-shadow:0 18px 44px rgba(0,0,0,.6);pointer-events:none;animation:oyFade .12s ease">
+  host.innerHTML=`<div style="position:absolute;left:${left}px;top:${top}px;z-index:8;width:204px;background:rgba(13,17,23,.94);border:1px solid rgba(255,255,255,.12);border-radius:12px;padding:13px;box-shadow:0 18px 44px rgba(0,0,0,.6);pointer-events:none;animation:oyFade .12s ease">
     <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><span style="width:9px;height:9px;border-radius:2px;background:${col};box-shadow:0 0 9px ${col}"></span><span class="mono" style="font-size:12.5px;font-weight:700">FTG ${f.tag||('#'+f.no)}</span></div>
     <div style="font-size:11.5px;font-weight:600;margin-bottom:2px">${esc(p?p.name:'Unassigned')}</div>
     <div style="font-size:10.5px;color:${col};font-weight:600;margin-bottom:10px">${p?(POURLBL[p.status]||p.status):f.type}</div>
@@ -1596,7 +1774,7 @@ function inspBlock(key){ const ins=DATA.inspections[key]||{},st=ins.status||'',c
 function openDetail(hit){
   closeDetail();
   if(hit.kind==='pin'){ const e=hit.data; const st=pinState(e); const col=PIN_COL[st]; const m={installed:'Installed',todo:'To install',next:'Next pour'}[st];
-    document.getElementById('embedpanel').innerHTML=`<div style="position:absolute;top:0;right:0;bottom:0;width:340px;z-index:9;background:rgba(15,18,24,.97);backdrop-filter:blur(24px);border-left:1px solid rgba(255,255,255,.1);box-shadow:-20px 0 60px rgba(0,0,0,.5);animation:oyIn .25s ease;display:flex;flex-direction:column">
+    document.getElementById('embedpanel').innerHTML=`<div style="position:absolute;top:0;right:0;bottom:0;width:340px;z-index:9;background:rgba(15,18,24,.97);border-left:1px solid rgba(255,255,255,.1);box-shadow:-20px 0 60px rgba(0,0,0,.5);animation:oyIn .25s ease;display:flex;flex-direction:column">
       <div style="padding:18px 20px;border-bottom:1px solid rgba(255,255,255,.07);display:flex;align-items:flex-start;justify-content:space-between">
         <div><div style="display:flex;align-items:center;gap:8px"><span style="width:9px;height:9px;border-radius:50%;background:${col};box-shadow:0 0 10px ${col}"></span><span class="mono" style="font-size:15px;font-weight:700">${esc(e.embedId||'—')}</span></div><div style="font-size:12px;color:${col};font-weight:600;margin-top:5px">${m}</div></div>
         <div onclick="closeDetail()" style="cursor:pointer;width:30px;height:30px;border-radius:8px;background:rgba(255,255,255,.05);display:flex;align-items:center;justify-content:center"><span class="ms" style="font-size:18px;color:#A6AEBB">close</span></div></div>
@@ -1639,7 +1817,7 @@ function openDetail(hit){
       <div style="font-size:12.5px;color:#C7CDD6;white-space:pre-wrap">${esc(mk.text||'')}</div><div style="font-size:10.5px;color:#7A8290;margin-top:8px">${esc(mk.by||'')} · ${fmtDate(mk.at)}</div>
       ${can('markupEdit')?`<button class="btn" style="width:100%;margin-top:10px" onclick="removeMarkup('${hit.id}')"><span class="ms" style="font-size:15px">delete</span> Delete note</button>`:''}`;
   }
-  document.getElementById('floatcard').innerHTML=`<div style="position:absolute;left:${left}px;top:${top}px;z-index:9;width:232px;background:rgba(16,20,26,.96);backdrop-filter:blur(20px);border:1px solid rgba(139,92,246,.3);border-radius:14px;padding:15px;box-shadow:0 24px 60px rgba(0,0,0,.6);animation:oyUp .18s ease">${body}</div>`;
+  document.getElementById('floatcard').innerHTML=`<div style="position:absolute;left:${left}px;top:${top}px;z-index:9;width:232px;background:rgba(13,17,23,.94);border:1px solid rgba(139,92,246,.3);border-radius:14px;padding:15px;box-shadow:0 24px 60px rgba(0,0,0,.6);animation:oyUp .18s ease">${body}</div>`;
 }
 function cycleInsp(key){ if(!can('inspect'))return toast('No permission','warn'); const cur=(DATA.inspections[key]||{}).status||'',next=INSP_STAGES[(INSP_STAGES.indexOf(cur)+1)%INSP_STAGES.length];
   const rec={status:next,updatedBy:ME.email||ME.name,updatedAt:Date.now()}; if(next==='READY'){rec.markedReadyBy=ME.name||ME.email;rec.markedReadyAt=Date.now();}else{const o=DATA.inspections[key]||{};if(o.markedReadyBy){rec.markedReadyBy=o.markedReadyBy;rec.markedReadyAt=o.markedReadyAt;}}
